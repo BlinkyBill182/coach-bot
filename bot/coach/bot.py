@@ -13,10 +13,11 @@ import time
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Update,
                       WebAppInfo)
 from telegram.constants import ChatAction
+from telegram.error import InvalidToken
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
                           TypeHandler, filters)
 
-from . import alarms, domain, eta, gcal, movement, onboarding, planner, reminders, stt, web
+from . import alarms, domain, eta, gcal, logs, movement, onboarding, planner, reminders, stt, web
 from .agent import BILLING_REPLY, Coach
 from .gcal import Calendar
 from .store import Store
@@ -94,13 +95,17 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def send_onboarding(update: Update) -> None:
-    """The questionnaire is a page inside Telegram, like the tracker."""
+    await offer_onboarding(update.message.reply_text)
+
+
+async def offer_onboarding(say) -> None:
+    """The questionnaire is a page inside Telegram, like the tracker. say: sends one message to the owner."""
     if not WEB_URL:
-        await update.message.reply_text("השאלון הוא דף בתוך טלגרם, וצריך להגדיר WEB_URL כדי לפתוח אותו.")
+        await say("השאלון הוא דף בתוך טלגרם, וצריך להגדיר WEB_URL כדי לפתוח אותו.")
         return
     url = WEB_URL.rstrip("/") + "/onboarding"
-    await update.message.reply_text("שאלון הפתיחה: 9 שאלות קצרות, שמהן אני בונה את הבסיס שלי עליך.",
-                                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 פתח את השאלון", web_app=WebAppInfo(url=url))]]))
+    await say("שאלון הפתיחה: 9 שאלות קצרות, שמהן אני בונה את הבסיס שלי עליך.",
+              reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 פתח את השאלון", web_app=WebAppInfo(url=url))]]))
 
 
 async def cmd_onboarding(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -566,6 +571,8 @@ async def post_init(app: Application) -> None:
         await app.bot.set_chat_menu_button(OWNER_ID, MenuButtonWebApp("מעקב", WebAppInfo(url=WEB_URL)))
     await web.start(store, TOKEN, OWNER_ID, describe=coach.describe_build,
                     notify=lambda text: app.bot.send_message(OWNER_ID, text))
+    if os.environ.pop("FIRST_RUN", ""):  # the setup page just finished, and it took their /start
+        await offer_onboarding(lambda text, **kw: app.bot.send_message(OWNER_ID, text, **kw))
     if cal.enabled:
         log.info("%s", await asyncio.to_thread(cal.check))
     else:
@@ -573,8 +580,7 @@ async def post_init(app: Application) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logs.start()
     loaded = store.load_starter(os.path.join(os.path.dirname(__file__), "..", "starter"))
     if loaded:
         log.info("new install: loaded the starter plan %s", loaded)
@@ -593,7 +599,12 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(tick, interval=60, first=5)
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    try:
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
+    except InvalidToken:
+        log.error("Telegram rejected the bot's token: it was revoked or replaced in BotFather. Put the new one in the server's settings.")
+        time.sleep(60)  # Docker restarts the bot; not in a tight loop
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

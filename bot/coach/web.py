@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl
 
 from aiohttp import web
 
-from . import onboarding
+from . import host, onboarding
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -74,6 +74,10 @@ def make_app(store: Store, bot_token: str, owner_id: int, describe=None, notify=
 
     def err(code: str, msg: str, status: int = 400) -> web.Response:
         return web.json_response({"code": code, "message": msg}, status=status)
+
+    async def tls(request: web.Request) -> web.Response:
+        """Caddy asks before it issues a certificate (bot/deploy/hostinger.yaml)."""
+        return web.Response(status=200 if await host.is_own(request.query.get("domain", "")) else 403)
 
     async def page(request: web.Request) -> web.Response:
         with open(TRACKER, encoding="utf-8") as f:
@@ -210,6 +214,7 @@ def make_app(store: Store, bot_token: str, owner_id: int, describe=None, notify=
                           "myaccount.google.com/permissions.</p>"
                           + (f"<p>Contact: {os.environ['CONTACT_EMAIL']}</p>" if os.environ.get("CONTACT_EMAIL") else ""))
     app = web.Application(middlewares=[auth], client_max_size=512 * 1024)
+    app.router.add_get("/_tls", tls)
     app.router.add_get("/about", about)
     app.router.add_get("/privacy", privacy)
     app.router.add_get("/", page)

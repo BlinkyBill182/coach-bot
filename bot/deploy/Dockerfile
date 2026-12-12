@@ -15,6 +15,6 @@ ENV PYTHONUNBUFFERED=1 \
     GOOGLE_SERVICE_ACCOUNT=/data/google_service_account.json \
     WEB_HOST=0.0.0.0 \
     PORT=8080
-RUN useradd --uid 1000 --no-create-home coach
+RUN useradd --uid 1000 --no-create-home coach && mkdir -p /data && chown coach /data
 USER coach
-CMD ["python", "-m", "coach.bot"]
+CMD ["python", "-m", "coach.start"]

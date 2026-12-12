@@ -1,0 +1,43 @@
+# The one-click install. Hostinger opens this file after checkout and the user presses Deploy; nothing has to be filled in.
+# Then they open the server's address in a browser and bot/web/setup.html does the rest.
+# Button: https://www.hostinger.com/docker-hosting?compose_url=<raw address of this file>
+name: coach
+services:
+  coach:
+    image: ghcr.io/blinkybill182/coach-bot:2.0.0-rc.1  # the trial version; ":2" from the first release on
+    restart: unless-stopped
+    stop_grace_period: 90s  # let a reply in progress finish before an update restarts the bot
+    volumes:
+      - coach-data:/data
+  # The tracker opens inside Telegram only over https. Caddy gets a certificate for the server's own name the first time
+  # someone opens it, after asking the bot (/_tls) that the name really is this server's.
+  web:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [coach]
+    ports: ["80:80", "443:443"]
+    volumes:
+      - caddy-data:/data
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        cat > /etc/caddy/Caddyfile <<'EOF'
+        {
+          on_demand_tls {
+            ask http://coach:8080/_tls
+          }
+        }
+        https:// {
+          tls {
+            on_demand
+          }
+          reverse_proxy coach:8080
+        }
+        http:// {
+          reverse_proxy coach:8080
+        }
+        EOF
+        exec caddy run --config /etc/caddy/Caddyfile
+volumes:
+  coach-data:
+  caddy-data:

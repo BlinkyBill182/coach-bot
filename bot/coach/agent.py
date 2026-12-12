@@ -161,6 +161,7 @@ def context_message(store: Store, now: Optional[dt.datetime] = None) -> str:
     return "\n".join(lines)
 
 
+KEY_REPLY = "המפתח של Claude פג או בוטל, ולכן אני לא יכול לענות. צריך ליצור מפתח חדש ולהחליף אותו בשרת."
 BILLING_REPLY = ("חשבון ה-API של Claude חסום כרגע: נגמר הקרדיט, או שהגעת למגבלת השימוש החודשית שהגדרת. "
                  "אז אני לא יכול לענות. שמרתי את ההודעה, ואטפל בה לבד כשהגישה תחזור. "
                  "אפשר להעלות את המגבלה או להוסיף קרדיט ב-console.anthropic.com (Limits, Plans & Billing).")
@@ -288,7 +289,7 @@ class Coach:
                     if queue:
                         self.store.add_pending(chat_id, content, history_text)
                     return BILLING_REPLY
-                reply, failed = f"שגיאה בחיבור ל-Claude ({e.status_code}). נסה שוב.", True
+                reply, failed = (KEY_REPLY if e.status_code == 401 else f"שגיאה בחיבור ל-Claude ({e.status_code}). נסה שוב."), True
                 break
             except anthropic.APIConnectionError:
                 reply, failed = "אין חיבור ל-Claude כרגע. נסה שוב בעוד רגע.", True

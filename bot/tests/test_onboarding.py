@@ -177,8 +177,12 @@ def test_apply_after_the_answers_changed_is_refused(store):
 def test_apply_is_ignored_when_the_targets_stay(store):
     fill(store)
     ob.review(store)
+    ob.finish(store, True, CHAT)  # the first time sets their own targets
+    mine = store.data("config/program")
+    ob.save_draft(store, {"weight": FULL["weight"] + 1})
+    assert ob.review(store)["propose"] is False
     ob.finish(store, True, CHAT)
-    assert store.data("config/program") is None
+    assert store.data("config/program") == mine
 
 
 def test_leaving_keeps_the_saved_answers_and_estimate(store):
@@ -460,3 +464,13 @@ def test_text_and_photos_stay_with_the_coach_even_with_a_draft_open(bot, store, 
     msg = SimpleNamespace(text="אכלתי עוף")
     asyncio.run(bot.on_text(SimpleNamespace(effective_user=SimpleNamespace(id=1234567), message=msg), ctx))
     assert responded == ["אכלתי עוף"]
+
+
+def test_a_new_user_gets_their_own_targets_even_when_close_to_the_example_plan(store):
+    fill(store)
+    r = ob.review(store)
+    assert r["first"] is True and r["propose"] is False
+    ob.finish(store, True, CHAT)
+    assert domain.TARGETS["train"]["k"] == r["estimate"]["targets"]["train"]["k"] == 2910
+    fill(store)
+    assert ob.review(store)["first"] is False  # from now on it compares with the targets they chose

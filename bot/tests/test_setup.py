@@ -240,7 +240,7 @@ def test_no_key_ever_reaches_the_log():
 def test_the_pictures_of_the_steps_are_served(flow):
     async def scenario(s, c, fake):
         page = await (await c.get("/")).text()
-        for name in ("new.jpg", "copy.jpg"):
+        for name in ("new.jpg", "copy.jpg", "where.jpg", "never.jpg"):
             assert f"/setup/img/{name}" in page
             r = await c.get(f"/setup/img/{name}")
             assert r.status == 200 and r.content_type == "image/jpeg"

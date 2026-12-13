@@ -39,7 +39,12 @@ input:focus,textarea:focus{border-color:var(--accent);outline:none}
 .err{background:var(--warn-soft);color:var(--warn);border-radius:12px;padding:12px 14px;margin:12px 0 0;font-weight:500}
 .note{background:var(--surface);border-radius:14px;padding:13px 15px;font-size:15px;margin:0 0 18px}
 .found{background:var(--good-soft);color:var(--good);border-radius:14px;padding:13px 15px;font-weight:700;margin:0 0 18px}
-.shot{display:block;width:100%;height:auto;border-radius:12px;margin:8px 0 2px}
+/* a framed picture with its own caption: people tried to press the Copy inside it (Ben, 14.12.2026) */
+.shot{margin:10px 0 4px;padding:10px;border:2px dashed var(--muted);border-radius:14px;background:var(--track);cursor:default}
+.shot figcaption{display:flex;align-items:center;gap:7px;margin:0 2px 8px;font-size:14px;font-weight:500;color:var(--muted)}
+b bdi{white-space:nowrap}
+.shot svg{flex:none;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round}
+.shot img{display:block;width:100%;height:auto;border-radius:6px}
 .foot{margin-top:auto;padding-top:20px;display:grid;gap:10px}
 .wait{display:flex;gap:12px;align-items:center;justify-content:center;color:var(--muted)}
 .dot{width:12px;height:12px;border-radius:50%;background:var(--accent)}
@@ -69,10 +74,10 @@ input:focus,textarea:focus{border-color:var(--accent);outline:none}
     <ol class="do">
       <li>פותחים את <bdi>BotFather</bdi>, הבוט הרשמי של טלגרם, ולוחצים <b><bdi>Create a New Bot</bdi></b>.
         <a class="go" href="https://t.me/BotFather?startapp" target="_blank" rel="noopener"><span>לפתוח את <bdi>BotFather</bdi></span></a>
-        <img class="shot" src="/setup/img/new.jpg" width="640" height="74" alt="השורה Create a New Bot במסך של BotFather"></li>
+        <figure class="shot"><figcaption><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3.5l1.5-2.5h6L16.5 8H20v11H4z"/><circle cx="12" cy="13" r="3.4"/></svg><span>צילום מסך. לוחצים ב־<bdi>BotFather</bdi>, לא כאן</span></figcaption><img src="/setup/img/new.jpg" width="640" height="74" alt="השורה Create a New Bot במסך של BotFather"></figure></li>
       <li>ממלאים שם לבוט, ומתחתיו שם משתמש באנגלית שנגמר ב־<bdi dir="ltr">bot</bdi>. השם תפוס? מנסים שם אחר. לוחצים <b><bdi>Create Bot</bdi></b>.</li>
       <li>נפתח מסך עם המפתח של הבוט. הוא מוסתר, וזה בסדר: לוחצים <b><bdi>Copy</bdi></b> וחוזרים לכאן. ב־<bdi>Revoke</bdi> לא נוגעים, הוא מבטל את המפתח.
-        <img class="shot" src="/setup/img/copy.jpg" width="640" height="212" alt="המפתח המוסתר, ומתחתיו הכפתור הכחול Copy והכפתור האדום Revoke"></li>
+        <figure class="shot"><figcaption><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3.5l1.5-2.5h6L16.5 8H20v11H4z"/><circle cx="12" cy="13" r="3.4"/></svg><span>צילום מסך. לוחצים ב־<bdi>BotFather</bdi>, לא כאן</span></figcaption><img src="/setup/img/copy.jpg" width="640" height="212" alt="המפתח המוסתר, ומתחתיו הכפתור הכחול Copy והכפתור האדום Revoke"></figure></li>
     </ol>
     <label for="v-token">מדביקים כאן את המפתח</label>
     <textarea id="v-token" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="123456789:AAE..."></textarea>
@@ -87,8 +92,13 @@ input:focus,textarea:focus{border-color:var(--accent);outline:none}
       <li>נרשמים לחשבון מפתחים של <bdi>Claude</bdi> עם המייל. האתר באנגלית. זה חשבון נפרד מהמנוי לצ'אט, גם אם יש לכם אחד.
         <a class="go" href="https://platform.claude.com/settings/billing" target="_blank" rel="noopener">לפתוח את דף התשלום</a></li>
       <li>קונים קרדיט: כסף ששמים מראש, והבוט משתמש בו. אפשר להתחיל ב־5 דולר, ולהשאיר את הטעינה האוטומטית כבויה. ככה השימוש נעצר כשהקרדיט נגמר.</li>
-      <li>יוצרים מפתח: <b><bdi>Create key</bdi></b>. בשורה <b><bdi>Expires</bdi></b> בוחרים <b><bdi>Never</bdi></b>, אחרת הבוט יפסיק לענות אחרי חודש. מעתיקים את המפתח מיד, כי הוא מוצג פעם אחת.
+      <li>פותחים את דף המפתחות ולוחצים <b><bdi>Create key</bdi></b>.
         <a class="go" href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">לפתוח את דף המפתחות</a></li>
+      <li>שואלים שם איפה הקוד רץ. בוחרים <b><bdi>Somewhere else</bdi></b>.
+        <figure class="shot"><figcaption><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3.5l1.5-2.5h6L16.5 8H20v11H4z"/><circle cx="12" cy="13" r="3.4"/></svg><span>צילום מסך. לוחצים באתר, לא כאן</span></figcaption><img src="/setup/img/where.jpg" width="760" height="694" alt="חלון עם ארבע אפשרויות. מסומנת האפשרות הימנית למטה, Somewhere else"></figure></li>
+      <li>ב־<bdi>Name</bdi> כותבים <bdi>coach</bdi>. ב־<bdi>Expires</bdi> בוחרים <b><bdi>Never</bdi></b>, אחרת הבוט יפסיק לענות אחרי חודש. בשאר לא נוגעים, ולוחצים <b><bdi>Create key</bdi></b>.
+        <figure class="shot"><figcaption><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3.5l1.5-2.5h6L16.5 8H20v11H4z"/><circle cx="12" cy="13" r="3.4"/></svg><span>צילום מסך. לוחצים באתר, לא כאן</span></figcaption><img src="/setup/img/never.jpg" width="760" height="546" alt="הטופס Create API key. הרשימה Expires פתוחה, ומסומנת האפשרות האחרונה, Never"></figure></li>
+      <li>מעתיקים את המפתח מיד, כי הוא מוצג פעם אחת, וחוזרים לכאן.</li>
     </ol>
     <label for="v-key">מדביקים כאן את המפתח</label>
     <input id="v-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-ant-...">

@@ -91,6 +91,11 @@ def answers(store: Store) -> dict:
     return _doc(store).get("answers") or {}
 
 
+def _starter_targets(store: Store) -> bool:
+    """Nobody has set targets yet, so the live ones belong to the example plan and not to this user."""
+    return store.data("config/program") is None
+
+
 def fresh_install(store: Store) -> bool:
     return store.data(DOC) is None and not store.list("log")
 
@@ -180,10 +185,11 @@ def review(store: Store) -> dict:
     a = _complete(_draft(_doc(store)))
     est = estimate(a)
     gap = target_gap(est["targets"])
-    propose = gap >= KEEP_GAP
-    if propose:
+    propose, first = gap >= KEEP_GAP, _starter_targets(store)
+    if propose or first:
         ToolRunner(store, None).onboarding_targets(est["targets"], confirm=False)
-    return {"estimate": est, "live": {t: dict(domain.TARGETS[t]) for t in ("train", "rest")}, "gap": round(gap, 4), "propose": propose}
+    return {"estimate": est, "live": {t: dict(domain.TARGETS[t]) for t in ("train", "rest")}, "gap": round(gap, 4), "propose": propose,
+            "first": first}
 
 
 def discard(store: Store) -> None:
@@ -225,7 +231,7 @@ def finish(store: Store, apply_targets: bool, chat_id: int) -> str:
     est = estimate(a)
     propose = target_gap(est["targets"]) >= KEEP_GAP
     lines = ["שמרתי את השאלון. מעכשיו אני עובד מהבסיס הזה."]
-    if apply_targets and propose:
+    if apply_targets and (propose or _starter_targets(store)):
         ToolRunner(store, None).onboarding_targets(est["targets"], confirm=True)
         lines.append(f"היעדים עודכנו. אימון: {_macro(est['targets']['train'])}. מנוחה: {_macro(est['targets']['rest'])}.")
     elif propose:

@@ -87,6 +87,7 @@ textarea{display:block;width:100%;min-height:136px;background:var(--surface);bor
 .line small{display:block;color:var(--muted);font-size:13px}
 .line em{font-style:normal;color:var(--accent);font-size:13px;align-self:center}
 .compare{display:grid;grid-template-columns:1fr auto auto;gap:8px 18px;align-items:baseline;margin:10px 0 2px}
+.compare.one{grid-template-columns:1fr auto}
 .compare .h{color:var(--muted);font-size:13px}
 .compare .c{text-align:center}
 .compare .v{font-family:var(--font-num);font-variant-numeric:tabular-nums;text-align:center;direction:ltr}
@@ -321,15 +322,19 @@ button:disabled{opacity:.55;cursor:default}
         + line("pantry", "תמיד בבית ותוספים", d.pantry || "דילגת");
       var t = e.targets, l = r.live;
       var estimate = '<div class="card pad"><h2>ההערכה</h2><p class="hint" style="margin:0">הוצאה בסיסית <span class="num">' + fmt(e.bmr) + "</span> קק״ל. ביום מנוחה בערך <span class=\"num\">" + fmt(round10(e.burn.rest)) + "</span>, וביום אימון בערך <span class=\"num\">" + fmt(round10(e.burn.train)) + "</span>. זו נוסחה, עם טעות של בערך 10%.</p>"
-        + '<div class="compare"><span class="h">קק״ל ליום</span><span class="h c">לפי הנוסחה</span><span class="h c">היעד היום</span>'
-        + '<span>יום אימון</span><span class="v new">' + fmt(t.train.k) + '</span><span class="v">' + fmt(l.train.k) + "</span>"
-        + '<span>יום מנוחה</span><span class="v new">' + fmt(t.rest.k) + '</span><span class="v">' + fmt(l.rest.k) + "</span></div>"
+        + '<div class="compare' + (r.first ? " one" : "") + '"><span class="h">קק״ל ליום</span><span class="h c">' + (r.first ? "היעד שלך" : "לפי הנוסחה") + "</span>" + (r.first ? "" : '<span class="h c">היעד היום</span>')
+        + '<span>יום אימון</span><span class="v new">' + fmt(t.train.k) + "</span>" + (r.first ? "" : '<span class="v">' + fmt(l.train.k) + "</span>")
+        + '<span>יום מנוחה</span><span class="v new">' + fmt(t.rest.k) + "</span>" + (r.first ? "" : '<span class="v">' + fmt(l.rest.k) + "</span>") + "</div>"
         + '<p class="macros">לפי הנוסחה, ביום אימון: ' + t.train.p + " חלבון, " + t.train.f + " שומן, " + t.train.c + " פחמימות. ביום מנוחה: " + t.rest.p + " חלבון, " + t.rest.f + " שומן, " + t.rest.c + " פחמימות.</p></div>";
-      var verdict = r.propose
+      var verdict = r.first
+        ? '<p class="verdict keep">עם היעדים האלה מתחילים. אחרי 4 שבועות מגמת המשקל קובעת, לא הנוסחה.</p>'
+        : r.propose
         ? '<p class="verdict change">הפער ' + gap + "%, אז אני מציע לעדכן את היעדים. שום דבר לא ישתנה בלי אישור שלך.</p>"
         : '<p class="verdict keep">הפער ' + gap + "%, פחות מ-5%, אז היעדים נשארים כמו שהם. אחרי 4 שבועות מגמת המשקל קובעת, לא הנוסחה.</p>";
       var dis = S.busy ? " disabled" : "";
-      var buttons = r.propose
+      var buttons = r.first
+        ? '<button type="button" class="primary" data-act="apply"' + dis + ">לשמור ולהתחיל</button>"
+        : r.propose
         ? '<button type="button" class="primary" data-act="apply"' + dis + ">לשמור ולעדכן יעדים</button><button type=\"button\" class=\"second\" data-act=\"save\"" + dis + ">לשמור בלי לשנות יעדים</button>"
         : '<button type="button" class="primary" data-act="save"' + dis + ">לשמור</button>";
       return { body: '<h1 tabindex="-1">סיכום</h1><p class="hint">לחיצה על שורה מחזירה לשאלה שלה.</p><div class="card">' + rows + "</div>" + estimate + verdict,

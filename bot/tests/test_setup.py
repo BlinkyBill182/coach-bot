@@ -1,13 +1,16 @@
 import asyncio
+import datetime as dt
+import importlib
 import json
 import os
 import stat
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from coach import host, settings, setup
+from coach import domain, host, settings, setup, start
 from tests.fake_services import BUSY, GOOD, KEY, POOR, STATE, make_app
 
 H = {"X-Setup": "1"}
@@ -58,7 +61,8 @@ def test_the_whole_install(flow):
         assert s.owner == 42
         s.finish()
         assert s.done.is_set()
-        assert settings.read() == {"TELEGRAM_TOKEN": GOOD, "ANTHROPIC_API_KEY": KEY, "OWNER_ID": 42, "WEB_URL": ""}
+        assert settings.read() == {"TELEGRAM_TOKEN": GOOD, "ANTHROPIC_API_KEY": KEY, "OWNER_ID": 42, "WEB_URL": "",
+                                   "INSTALLED": domain.today().isoformat()}
         assert stat.S_IMODE(os.stat(settings.PATH).st_mode) == 0o600
         assert (await (await c.get("/setup/state")).json())["step"] == "done"
     flow(scenario)
@@ -242,3 +246,86 @@ def test_the_pictures_of_the_steps_are_served(flow):
             assert r.status == 200 and r.content_type == "image/jpeg"
         assert (await c.get("/setup/img/../../coach/setup.py")).content_type == "text/html"  # nothing else from the disk
     flow(scenario)
+
+
+def test_railway_gives_the_address_and_a_lasting_disk_is_a_must(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PATH", str(tmp_path / "settings.json"))
+    settings.save({"WEB_URL": "https://old.up.railway.app/"})
+    monkeypatch.setenv("WEB_URL", "")
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "new.up.railway.app")
+    settings.load()
+    assert os.environ["WEB_URL"] == "https://new.up.railway.app/"
+
+    disk = str(tmp_path)
+    monkeypatch.delenv("RAILWAY_PROJECT_ID", raising=False)
+    start.check_disk(disk)  # any other server
+    monkeypatch.setenv("RAILWAY_PROJECT_ID", "x")
+    monkeypatch.delenv("RAILWAY_VOLUME_MOUNT_PATH", raising=False)
+    with pytest.raises(SystemExit, match="No volume"):
+        start.check_disk(disk)
+    monkeypatch.setenv("RAILWAY_VOLUME_MOUNT_PATH", disk)
+    start.check_disk(disk)
+    os.chmod(disk, 0o500)
+    try:
+        with pytest.raises(SystemExit, match="not writable"):
+            start.check_disk(disk)
+    finally:
+        os.chmod(disk, 0o700)
+
+
+def test_a_stranger_who_blocked_the_bot_does_not_stop_the_wait(flow, monkeypatch):
+    async def scenario(s, c, fake):
+        await send(c, "token", GOOD)
+        await send(c, "key", KEY)
+        real = s.telegram
+
+        async def blocked(method, token="", **params):
+            if params.get("chat_id") == 9:
+                raise setup.Problem("no answer")
+            return await real(method, token, **params)
+        s.telegram = blocked
+        fake["press"]("/start", user=9)
+        await asyncio.sleep(.4)
+        fake["press"](f"/start {s.code}", user=42)
+        await asyncio.sleep(.4)
+        assert s.owner == 42
+    flow(scenario)
+
+
+@pytest.fixture
+def bot(store, monkeypatch, tmp_path):
+    for k, v in {"TELEGRAM_TOKEN": "1:x", "OWNER_ID": "42", "DB_PATH": str(tmp_path / "b.db"), "ANTHROPIC_API_KEY": "test",
+                 "GOOGLE_TOKEN": str(tmp_path / "none.json"), "RAILWAY_PROJECT_ID": "x"}.items():
+        monkeypatch.setenv(k, v)
+    b = importlib.import_module("coach.bot")
+    monkeypatch.setattr(b, "OWNER_ID", 42)
+    monkeypatch.setattr(b, "store", store)
+    monkeypatch.setattr(b, "INSTALLED", "2026-12-13")
+    return b
+
+
+def test_the_trial_notice_goes_out_once_and_a_failure_does_not_lose_it(bot, monkeypatch):
+    said, pinned, down = [], [], [True]
+
+    async def send_message(chat, text):
+        if down[0]:
+            raise OSError("Telegram is down")
+        said.append(text)
+        return SimpleNamespace(message_id=7)
+
+    async def pin_chat_message(chat, mid):
+        pinned.append(mid)
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=send_message, pin_chat_message=pin_chat_message))
+    at = lambda day, hour: asyncio.run(bot.trial_notice(ctx, dt.datetime(2027, 1, day, hour, tzinfo=domain.TZ)))
+    at(5, 23)
+    at(6, 9)
+    with pytest.raises(OSError):
+        at(6, 10)
+    down[0] = False
+    at(7, 15)  # a day late is fine
+    at(8, 10)
+    assert len(said) == 1 and "12.1" in said[0] and pinned == [7]
+    monkeypatch.delenv("RAILWAY_PROJECT_ID")
+    bot.store.db.execute("DELETE FROM sent")
+    at(9, 10)  # another host has no trial
+    assert len(said) == 1

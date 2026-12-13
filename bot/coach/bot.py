@@ -33,6 +33,7 @@ GOOGLE_TOKEN = os.environ.get("GOOGLE_TOKEN", "google_token.json")
 GOOGLE_SERVICE_ACCOUNT = os.environ.get("GOOGLE_SERVICE_ACCOUNT", "google_service_account.json")
 GOOGLE_CALENDAR_ID = os.environ.get("GOOGLE_CALENDAR_ID", "")
 WEB_URL = os.environ.get("WEB_URL", "")  # https://<host>/  (Mini App)
+INSTALLED = os.environ.get("INSTALLED", "")  # the day the setup page finished; empty after an install by hand
 # Google Tasks sync is off since 2026-10-21: the user works with the bot, and the tasks only duplicated its reminders.
 GOOGLE_TASKS = os.environ.get("GOOGLE_TASKS") == "1"
 # Planned reminders (wake, meals, leave, sets, packing, follow-ups). Set AUTO_REMINDERS=0 to switch them off;
@@ -451,6 +452,19 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await send(ctx, s["text"], [tuple(b) for b in s.get("buttons") or []])
     if reminders.EVENING <= now_min < reminders.EVENING + 60 and store.mark_sent(f"{ds}:evening"):
         await evening(ctx, now)
+    await trial_notice(ctx, now)
+
+
+async def trial_notice(ctx: ContextTypes.DEFAULT_TYPE, now: dt.datetime) -> None:
+    """Railway stops the bot when its trial month ends, and a stopped bot can't say why. So it says it a few days before, and pins it.
+    Marked only once it went out: late is fine, lost is not."""
+    if not (INSTALLED and os.environ.get("RAILWAY_PROJECT_ID")) or now.hour < 10 or store.was_sent("trial_ends"):
+        return
+    ends = dt.date.fromisoformat(INSTALLED) + dt.timedelta(days=30)
+    if now.date() >= ends - dt.timedelta(days=6):
+        msg = await ctx.bot.send_message(OWNER_ID, reminders.trial_ends(ends))
+        store.mark_sent("trial_ends")
+        await ctx.bot.pin_chat_message(OWNER_ID, msg.message_id)
 
 
 async def traffic_check(ctx: ContextTypes.DEFAULT_TYPE, now: dt.datetime) -> None:
@@ -571,8 +585,9 @@ async def post_init(app: Application) -> None:
         await app.bot.set_chat_menu_button(OWNER_ID, MenuButtonWebApp("מעקב", WebAppInfo(url=WEB_URL)))
     await web.start(store, TOKEN, OWNER_ID, describe=coach.describe_build,
                     notify=lambda text: app.bot.send_message(OWNER_ID, text))
-    if os.environ.pop("FIRST_RUN", ""):  # the setup page just finished, and it took their /start
+    if INSTALLED and not store.was_sent("onboarding"):  # the setup page took their /start
         await offer_onboarding(lambda text, **kw: app.bot.send_message(OWNER_ID, text, **kw))
+        store.mark_sent("onboarding")
     if cal.enabled:
         log.info("%s", await asyncio.to_thread(cal.check))
     else:
@@ -600,7 +615,9 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(tick, interval=60, first=5)
     try:
-        app.run_polling(allowed_updates=Update.ALL_TYPES)
+        log.info("connecting to Telegram. Nothing after this line? Telegram is out of reach, and the bot keeps trying")
+        # not exiting: Railway gives up on a bot that exited 10 times
+        app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)
     except InvalidToken:
         log.error("Telegram rejected the bot's token: it was revoked or replaced in BotFather. Put the new one in the server's settings.")
         time.sleep(60)  # Docker restarts the bot; not in a tight loop

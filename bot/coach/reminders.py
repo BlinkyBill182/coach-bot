@@ -175,3 +175,16 @@ def afternoon_text(gap: dict, changes: list[str], left: dict) -> str:
         lines += [f"• {c}" for c in changes]
     lines.append(f"נשאר להיום: {max(0, left['k']):,.0f} קק״ל, {max(0, left['p']):.0f} ג׳ חלבון.")
     return "\n".join(lines)
+
+
+def trial_ends(day: dt.date) -> str:
+    return f"""אם פתחתם חשבון ב-Railway כשהתקנתם אותי, חודש הניסיון שם נגמר בערך ב-{day.day}.{day.month}. ביום הזה אפסיק לענות. זה צפוי, וממשיכים בחינם ובלי כרטיס אשראי.
+
+ביום שאני מפסיק לענות:
+1. נכנסים לדף התוכניות: https://railway.com/workspace/plans
+2. גוללים אל מתחת לתוכניות בתשלום, ולוחצים Downgrade to Free.
+3. פותחים שם את הפרויקט שלי. ליד ההפעלה האחרונה לוחצים על שלוש הנקודות, ואז Redeploy.
+
+כדאי לעשות את זה באותו שבוע: מי שנשאר 30 יום בלי תוכנית, Railway מוחקת את המעקב שלו.
+
+כבר עברתם לתוכנית חינמית או בתשלום? אין מה לעשות."""

@@ -5,6 +5,7 @@ against the real service before the next step. Nothing is written to the log or 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -14,7 +15,7 @@ import time
 import aiohttp
 from aiohttp import web
 
-from . import host, settings
+from . import domain, host, settings
 
 log = logging.getLogger(__name__)
 PAGE = os.path.join(os.path.dirname(__file__), "..", "web", "setup.html")
@@ -129,12 +130,14 @@ class Setup:
                     break
                 if chat.get("type") == "private" and words[:1] == ["/start"] and chat.get("id") not in told and len(told) < 20:
                     told.add(chat.get("id"))
-                    await self.telegram("sendMessage", chat_id=chat["id"],
-                                        text="ההתקנה עוד לא הסתיימה. חזרו לדף ההתקנה בדפדפן, ולחצו שם על \"לפתוח את הבוט שלי\".")
+                    with contextlib.suppress(Problem):  # an answer that failed must not end the wait for the owner
+                        await self.telegram("sendMessage", chat_id=chat["id"],
+                                            text="ההתקנה עוד לא הסתיימה. חזרו לדף ההתקנה בדפדפן, ולחצו שם על \"לפתוח את הבוט שלי\".")
 
     def finish(self) -> None:
         if self.token and self.key and self.owner and not self.done.is_set():
-            settings.save({"TELEGRAM_TOKEN": self.token, "ANTHROPIC_API_KEY": self.key, "OWNER_ID": self.owner, "WEB_URL": self.url})
+            settings.save({"TELEGRAM_TOKEN": self.token, "ANTHROPIC_API_KEY": self.key, "OWNER_ID": self.owner, "WEB_URL": self.url,
+                           "INSTALLED": domain.today().isoformat()})
             self.done.set()
 
     def state(self) -> dict:

@@ -18,6 +18,9 @@ def read() -> dict:
 
 
 def load() -> None:
+    domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN")  # the address Railway gives; after a change there, the new one
+    if domain and not os.environ.get("WEB_URL"):
+        os.environ["WEB_URL"] = f"https://{domain}/"
     for k, v in read().items():
         if v and not os.environ.get(k):
             os.environ[k] = str(v)

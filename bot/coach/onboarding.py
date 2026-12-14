@@ -123,7 +123,23 @@ def save_avoid(store: Store, a: dict) -> list[str]:
     words = menu.avoid_words(a.get("avoid"))
     kept = [x for x in (store.data("config/avoid") or {}).get("items") or [] if x.get("why") != AVOID_WHY]
     store.set("config/avoid", {"items": kept + [{"word": w, "until": "", "why": AVOID_WHY} for w in words]})
+    store.set_meta("avoid_known", json.dumps(words, ensure_ascii=False))
     return words
+
+
+def learn_avoid(store: Store) -> list[str]:
+    """Once for every version that understands more of what people write: an answer given before it knew "בלי חלב" left the
+    yogurt in the menu. Adds only what is new, so a food they asked for back in the chat stays."""
+    now = menu.avoid_words(answers(store).get("avoid"))
+    items = (store.data("config/avoid") or {}).get("items") or []
+    before = json.loads(store.get_meta("avoid_known") or "null")
+    if before is None:
+        before = [x["word"] for x in items if x.get("why") == AVOID_WHY]
+    new = [w for w in now if w not in before and w not in {x["word"] for x in items}]
+    if new or store.data("config/avoid") is None:
+        store.set("config/avoid", {"items": items + [{"word": w, "until": "", "why": AVOID_WHY} for w in new]})
+    store.set_meta("avoid_known", json.dumps(now, ensure_ascii=False))
+    return new
 
 
 def menu_is_ours(store: Store) -> bool:

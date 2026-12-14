@@ -4,7 +4,7 @@
 name: coach
 services:
   coach:
-    image: ghcr.io/blinkybill182/coach-bot:2.0.0-rc.6  # the trial version; ":2" from the first release on
+    image: ghcr.io/blinkybill182/coach-bot:2.0.0-rc.7  # the trial version; ":2" from the first release on
     restart: unless-stopped
     stop_grace_period: 90s  # let a reply in progress finish before an update restarts the bot
     volumes:

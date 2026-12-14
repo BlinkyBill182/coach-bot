@@ -22,7 +22,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 from telegram.request import HTTPXRequest
 
 from . import alarms, domain, eta, gcal, logs, menu, movement, onboarding, planner, reminders, stt, video, web
-from .agent import BILLING_REPLY, MENU_ASK, PHOTO_ASK, Coach
+from .agent import BILLING_REPLY, PHOTO_ASK, Coach
 from .gcal import Calendar
 from .store import Store
 from .tools import ToolRunner, week_summary, weekly_skip
@@ -93,6 +93,25 @@ async def send(ctx: ContextTypes.DEFAULT_TYPE, text: str, buttons=None, with_app
         last = i + 4000 >= len(text)
         await ctx.bot.send_message(OWNER_ID, text[i:i + 4000],
                                    reply_markup=keyboard(buttons or [], with_app) if last else None)
+
+
+TYPING_EVERY = 4.5  # seconds: Telegram drops the sign after 5, and an answer takes about 15
+
+
+async def answer(ctx: ContextTypes.DEFAULT_TYPE, content, history: str) -> str:
+    """The coach's reply, with "typing" on screen until it's ready: ten silent seconds look like a bot that died."""
+    async def typing() -> None:
+        while True:
+            try:
+                await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
+            except Exception as e:  # only the sign is lost
+                log.debug("typing sign: %s", e)
+            await asyncio.sleep(TYPING_EVERY)
+    sign = asyncio.create_task(typing())
+    try:
+        return await coach.respond(OWNER_ID, content, history)
+    finally:
+        sign.cancel()
 
 
 async def notify(ctx: ContextTypes.DEFAULT_TYPE, text: str, buttons=None, with_app=False) -> None:
@@ -220,7 +239,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     link = video.find_link(update.message.text)
     if link:
         text += f"\n\n[קישור לסרטון מ{video.site(link)}. הבוט לא פותח קישורים כאלה: צריך לבקש את הסרטון עצמו כקובץ]"
-    await send(ctx, await coach.respond(OWNER_ID, text, text))
+    await send(ctx, await answer(ctx, text, text))
 
 
 async def on_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -239,7 +258,7 @@ async def on_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     full, short = await watched(update, ctx, caption, data=data, suffix=suffix)
     asked = with_quote(update.message, caption or "שלחתי סרטון.")
     await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
-    reply = await coach.respond(OWNER_ID, f"{asked}\n\n{full}", f"[סרטון] {asked}\n\n{short}")
+    reply = await answer(ctx, f"{asked}\n\n{full}", f"[סרטון] {asked}\n\n{short}")
     await send(ctx, reply)
 
 
@@ -291,16 +310,14 @@ async def look(updates: list[Update], ctx: ContextTypes.DEFAULT_TYPE, words: str
     if not blocks:
         return
     said = words or next((u.message.caption for u in updates if u.message.caption), None)
-    asked_for_menu = time.time() - float(store.get_meta("order_asked") or 0) < 1800  # /order, until a menu is read
-    caption = with_quote(updates[0].message, said or (MENU_ASK if asked_for_menu else PHOTO_ASK))
+    caption = with_quote(updates[0].message, said or PHOTO_ASK)
     tag = "[תמונה]" if len(blocks) == 1 else f"[{len(blocks)} תמונות]"
-    await send(ctx, await coach.respond(OWNER_ID, [*blocks, {"type": "text", "text": caption}], f"{tag} {said or (MENU_ASK if asked_for_menu else '')}".strip()))
+    await send(ctx, await answer(ctx, [*blocks, {"type": "text", "text": caption}], f"{tag} {said or ''}".strip()))
 
 
 async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
         return
-    store.set_meta("order_asked", str(time.time()))
     await update.message.reply_text(domain.say(
         "[[שלח|שלחי]] לי את התפריט, ואציע שלוש מנות לפי מה שנשאר לך היום.\n\n"
         "• במסעדה: תמונה של התפריט.\n"
@@ -328,7 +345,7 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("לא שמעתי כלום בהקלטה. אפשר לנסות שוב.")
         return
     asked = with_quote(update.message, text)
-    reply = await coach.respond(OWNER_ID, asked, f"[קולית] {asked}")
+    reply = await answer(ctx, asked, f"[קולית] {asked}")
     await send(ctx, f"🎤 שמעתי: {text}\n\n{reply}")
 
 
@@ -421,7 +438,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer("רגע…")
         ask = build_ask(parts[1])
         await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
-        await send(ctx, await coach.respond(OWNER_ID, ask, ask))
+        await send(ctx, await answer(ctx, ask, ask))
     elif kind == "still" and len(parts) == 3:
         await q.answer()
         await q.edit_message_reply_markup(None)
@@ -815,8 +832,9 @@ async def post_init(app: Application) -> None:
     await web.start(store, TOKEN, OWNER_ID, describe=coach.describe_build,
                     notify=lambda text: app.bot.send_message(OWNER_ID, text, reply_markup=keyboard_rows(build_offers())))
     if store.data("config/program"):  # installs from before the menu followed the targets and what they don't eat
-        if store.data("config/avoid") is None:
-            onboarding.save_avoid(store, onboarding.answers(store))
+        learned = onboarding.learn_avoid(store)
+        if learned:
+            log.info("foods the questionnaire's answer also rules out: %s", len(learned))
         menu.refit(store)
     if INSTALLED and not store.was_sent("onboarding"):  # the setup page took their /start
         await offer_onboarding(lambda text, **kw: app.bot.send_message(OWNER_ID, text, **kw))

@@ -323,3 +323,8 @@ def test_a_meal_whose_time_passed_is_asked_about(store):
     store.save_day(day)
     text = agent.context_message(store, now)
     assert "time passed" not in text and "Logged items: ארוחת צהריים." in text
+
+
+def test_no_code_sandbox_next_to_the_web_tools():
+    from coach import agent
+    assert all(t["allowed_callers"] == ["direct"] for t in agent.WEB_TOOLS)

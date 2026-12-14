@@ -173,11 +173,7 @@ def test_a_photo_with_no_words_may_be_a_menu(bot, monkeypatch):
         sent.append(text)
     asyncio.run(bot.cmd_order(NS(effective_user=NS(id=42), message=NS(reply_text=reply_text)), ctx))
     assert "שלוש מנות" in sent[-1] and "[[" not in sent[-1]
-    asyncio.run(bot.on_photo(photo(), ctx))
-    assert asked[-1][0][-1]["text"] == agent.MENU_ASK
-    from coach import order
-    order.read(bot.store, {"dishes": [{"name": "מרק", "protein": 9, "fat": 4, "carbs": 20}]})
-    asyncio.run(bot.on_photo(photo(), ctx))  # the menu was read: the next photo is a photo again
+    asyncio.run(bot.on_photo(photo(), ctx))  # /order, and then a plate: the question still fits both
     assert asked[-1][0][-1]["text"] == agent.PHOTO_ASK
 
 
@@ -245,3 +241,26 @@ def test_one_answer_at_a_time(store, monkeypatch):
         await asyncio.gather(*(c.respond(1, "a", "a") for _ in range(3)))
     asyncio.run(go())
     assert most == [1]
+
+
+def test_typing_stays_on_until_the_answer(bot, monkeypatch):
+    asked, sent = phone(bot, monkeypatch)
+    signs = []
+
+    async def action(*a, **k):
+        signs.append(len(sent))
+        if len(signs) == 2:
+            raise RuntimeError("a dropped connection")
+
+    async def slow(chat, content, history):
+        await asyncio.sleep(0.05)
+        return "תשובה"
+    monkeypatch.setattr(bot.coach, "respond", slow)
+    monkeypatch.setattr(bot, "TYPING_EVERY", 0.01)
+
+    async def go():
+        await bot.on_text(NS(effective_user=NS(id=42), message=NS(text="שלום", reply_to_message=None)), NS(bot=NS(send_chat_action=action)))
+        n = len(signs)
+        await asyncio.sleep(0.04)
+        assert n >= 4 and len(signs) == n and sent == ["תשובה"]  # went on after an error, and stopped with the answer
+    asyncio.run(go())

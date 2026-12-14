@@ -98,7 +98,6 @@ def read(store: Store, args: dict) -> dict:
     place = str(args.get("place") or (before or {}).get("place") or "").strip()
     store.set_meta("menu", json.dumps({"ts": time.time(), "at": now.strftime("%H:%M"), "place": place,
                                        "dishes": list(dishes.values())[:KEEP]}, ensure_ascii=False))
-    store.set_meta("order_asked", "0")  # the photo /order waited for has come
     known = avoids(store, ds)
     hidden = {d["n"]: w for d in dishes.values() if (w := why_not(store, d, ds, known))}
     day = store.day(ds)

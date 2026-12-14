@@ -3,6 +3,7 @@ import asyncio
 import datetime as dt
 import glob
 import importlib
+import json
 import os
 import re
 from types import SimpleNamespace as NS
@@ -257,3 +258,19 @@ def test_a_dropped_connection_to_telegram_is_tried_again(tmp_path, monkeypatch):
         await runner.cleanup()
     asyncio.run(go())
     assert hits == [1]
+
+
+def test_an_answer_from_an_earlier_version_is_read_again(tmp_path):
+    """rc.4 didn't know "בלי חלב": the menu kept its yogurt, and the bot told the user it wouldn't offer it (14.12)."""
+    from coach import onboarding
+    s = person(tmp_path, avoid="בלי חלב")
+    s.set("config/avoid", {"items": [{"word": "כוסבר", "until": "", "why": "לא טעים"}]})  # as it was saved then, and a word from the chat
+    s.db.execute("DELETE FROM meta WHERE key='kv:avoid_known'")  # that version didn't keep it
+    s.db.commit()
+    s.set_meta("menu_fit", "")
+    s.set("config/schedule", json.load(open(menu.STARTER, encoding="utf-8")))
+    assert menu.refit(s) and "יוגורט" in menu_text(s)
+    assert "יוגורט" in onboarding.learn_avoid(s) and menu.refit(s) and "יוגורט" not in menu_text(s)
+    assert [x["word"] for x in s.data("config/avoid")["items"]][0] == "כוסבר"
+    s.set("config/avoid", {"items": []})  # later they ask for the yogurt back
+    assert onboarding.learn_avoid(s) == [] and s.data("config/avoid") == {"items": []}

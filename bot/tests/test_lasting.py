@@ -17,7 +17,7 @@ def test_set_targets_needs_a_preview_and_a_later_yes(store):
     out, err = run(first, "set_targets", {"day_type": "train", "kcal": 3000, "confirm": True})
     assert err and "preview" in out["error"]
     out, err = run(first, "set_targets", {"day_type": "train", "kcal": 3000, "confirm": False})
-    assert not err and out["needs_ben_yes"] and out["preview"]["after"]["k"] == 3000
+    assert not err and out["needs_their_yes"] and out["preview"]["after"]["k"] == 3000
     out, err = run(first, "set_targets", {"day_type": "train", "kcal": 3000, "confirm": True})
     assert err and "hasn't answered" in out["error"]  # same turn: the user hasn't said yes yet
     assert domain.TARGETS["train"]["k"] == 2850

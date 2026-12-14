@@ -56,7 +56,7 @@ def usage_text(store: Store, days: int = 7) -> str:
         d = (domain.today() - dt.timedelta(days=i)).isoformat()
         u = json.loads(store.get_meta(f"usage:{d}") or "{}")
         if u:
-            out.append(f"{d}: " + ", ".join(f"{m.replace('claude-', '')} {v['calls']} calls ${v['usd']:.2f}" for m, v in u.items())
+            out.append(f"{d}: " + ", ".join(f"{m.replace('claude-', '')} {v['calls']} calls" + (f", {v['searches']} searches" if v.get("searches") else "") + f" ${v['usd']:.2f}" for m, v in u.items())
                        + f" = ${sum(v['usd'] for v in u.values()):.2f}")
     return "API usage (bot estimate):\n" + ("\n".join(out) if out else "nothing recorded yet") + "\n"
 

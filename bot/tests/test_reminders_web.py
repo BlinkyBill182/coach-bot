@@ -75,10 +75,10 @@ def test_api_roundtrip(store):
 
 def test_evening_text_sends_shopping_list_before_sunday_only(store):
     day = store.day("2026-11-07")
-    saturday = reminders.evening_text(day, None, domain.parse_date("2026-11-08"), False, None)
-    assert "קניות לשבוע:" in saturday
-    for line in domain.SHOPPING:
-        assert line in saturday
+    extras = {"shopping": ["חלבון: חזה עוף 1.2 ק״ג."]}
+    saturday = reminders.evening_text(day, None, domain.parse_date("2026-11-08"), False, None, extras)
+    assert "קניות לשבוע:" in saturday and extras["shopping"][0] in saturday
+    assert "קניות" not in reminders.evening_text(day, None, domain.parse_date("2026-11-08"), False, None)  # their own menu: no list
     for tomorrow in ("2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12", "2026-11-13", "2026-11-14"):
-        assert "קניות לשבוע:" not in reminders.evening_text(day, None, domain.parse_date(tomorrow), False, None)
+        assert "קניות לשבוע:" not in reminders.evening_text(day, None, domain.parse_date(tomorrow), False, None, extras)
 

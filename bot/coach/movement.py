@@ -167,7 +167,9 @@ def proposal_text(s: Optional[dict], preview: dict, week_change: Optional[float]
              f"🍚 {k} קק״ל פחות היום: {c} ג׳ פחמימות פחות"
              + (f" ב{preview['meal']}" if preview.get("meal") else "")
              + f". היעד יורד מ-{preview['before']:,.0f} ל-{preview['after']:,.0f} קק״ל, החלבון והשומן לא זזים. מחר חוזרים ליעד הרגיל."]
-    if goal != "lose" and (week_change is None or week_change < 0.1):
+    if goal == "keep":
+        lines += ["", "ההמלצה שלי: הליכה, בלי לגעת באוכל."]
+    elif goal != "lose" and (week_change is None or week_change < 0.1):
         trend = "המשקל כמעט לא עלה השבוע" if week_change is not None else "אין עדיין מגמת משקל של שבועיים"
         lines += ["", f"ההמלצה שלי: הליכה. {trend}, והורדת אוכל הולכת נגד העלייה."]
     return "\n".join(lines)

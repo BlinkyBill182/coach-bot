@@ -31,6 +31,9 @@ def no_eta(monkeypatch):
 def _default_program():
     """Tools may change targets and the week in memory; every test starts from the defaults."""
     from coach import domain
-    domain.apply_program(None)
-    yield
-    domain.apply_program(None)
+    for _ in range(2):
+        domain.apply_program(None)
+        domain.apply_avoid(None)
+        domain.PERSON.clear()
+        if not _:
+            yield

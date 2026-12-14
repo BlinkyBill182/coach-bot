@@ -42,7 +42,7 @@ def test_morning_text_coach_voice(store):
     plan = domain.day_plan(store.schedule(), day)
     txt = reminders.morning_text(day, plan, {"name": "לחיצת חזה", "w": 62.5, "r": 6, "up": True, "prev": "60×8, 60×8, 60×8"},
                                  "רצף: 6 ימים סגורים. שומרים עליו.")
-    assert txt.startswith("בוקר. יום 5, פלג עליון.")
+    assert txt.startswith("בוקר. היום פלג עליון.")
     assert "המשימה: לחיצת חזה 62.5 ק״ג × 6." in txt and "מעלים." in txt and txt.endswith("שומרים עליו.")
     first = reminders.morning_text(day, plan, None, None)
     assert "קובעים את נקודת ההתחלה" in first

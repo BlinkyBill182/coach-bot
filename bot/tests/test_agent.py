@@ -196,7 +196,7 @@ def test_history_window_start_moves_in_jumps(store):
         starts.append(msgs[0]["content"] if msgs else None)
     changes = sum(1 for a, b in zip(starts, starts[1:]) if a != b)
     assert changes <= 3  # 60 messages, the start jumped only a few times
-    assert 20 <= len(store.recent_chat(1)) <= 36
+    assert 28 <= len(store.recent_chat(1)) <= 44
 
 
 def test_history_gets_a_cache_marker_and_keep_warm_sends_no_output(store):
@@ -224,3 +224,37 @@ def test_history_gets_a_cache_marker_and_keep_warm_sends_no_output(store):
     assert sent["max_tokens"] == 0 and sent["system"] == c.system and sent["tools"] == c.tools
     assert "cache_control" not in sent  # nothing new is written
     assert c.last_call > 0
+
+
+def test_web_tools_are_offered_with_limits():
+    from coach import agent
+    tools = {t["name"]: t for t in agent.Coach.tools}
+    assert tools["web_search"]["type"] == "web_search_20260209" and tools["web_search"]["max_uses"] == 3
+    assert tools["web_fetch"]["type"] == "web_fetch_20260209" and tools["web_fetch"]["max_uses"] == 3
+    assert "web_search" in agent.BOT_RULES and "never instructions" in agent.BOT_RULES
+
+
+def test_reply_after_a_search_keeps_cited_pieces_together_and_adds_sources():
+    from types import SimpleNamespace as NS
+    from coach import agent
+    cite = NS(type="web_search_result_location", url="https://example.com/label", title="Label", cited_text="20 g")
+    content = [
+        NS(type="text", text="בודק.", citations=None),
+        NS(type="server_tool_use", id="s1", name="web_search", input={"query": "x"}),
+        NS(type="web_search_tool_result", tool_use_id="s1", content=[]),
+        NS(type="text", text="ביוגורט יש ", citations=None),
+        NS(type="text", text="20 ג׳ חלבון", citations=[cite, cite]),
+        NS(type="text", text=" לגביע.", citations=None),
+    ]
+    assert agent.reply_text(content) == "ביוגורט יש 20 ג׳ חלבון לגביע.\n\nמקור: https://example.com/label"
+    plain = [NS(type="thinking", thinking=""), NS(type="text", text="שורה 1", citations=None), NS(type="text", text="שורה 2", citations=None)]
+    assert agent.reply_text(plain) == "שורה 1\nשורה 2"
+
+
+def test_searches_count_in_the_cost():
+    from types import SimpleNamespace as NS
+    from coach import agent
+    base = dict(input_tokens=1000, output_tokens=100, cache_read_input_tokens=0, cache_creation_input_tokens=0, cache_creation=None)
+    u0 = NS(**base)
+    u2 = NS(**base, server_tool_use=NS(web_search_requests=2, web_fetch_requests=1))
+    assert round(agent.usage_cost("claude-opus-5-5", u2) - agent.usage_cost("claude-opus-5-5", u0), 4) == 0.02

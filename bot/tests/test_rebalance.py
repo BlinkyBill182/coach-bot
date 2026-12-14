@@ -158,3 +158,12 @@ def test_taking_back_topups_is_saved(store, monkeypatch):
                                                "p": 105, "f": 55, "c": 285}))
     lunch = domain.day_plan(store.schedule(), store.day(ds))[0]
     assert lunch["d"] == "עוף" and lunch["p"] == 50  # top-ups taken back and saved
+
+
+def test_no_gainer_anywhere_in_the_plan():
+    """Top-ups are everyday food, not a supplement someone may not have."""
+    from coach import domain
+    d, plan = _dinner_day([])  # a big gap: the rebalance adds every top-up it can
+    plan, changes = domain.rebalance(d, plan, 9 * 60)
+    assert "גיינר" not in plan[0]["d"] and not any("גיינר" in c for c in changes)
+    assert not any("גיינר" in t[0] for t in domain.TOPUPS + domain.PORTABLE)

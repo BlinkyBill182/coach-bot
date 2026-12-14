@@ -10,7 +10,7 @@ import re
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from .personal import GYM_HOURS, GYM_NAME, PREP, SHOP_FOR_WEEKDAY, SHOPPING  # noqa: F401
+from .personal import GYM_HOURS, GYM_NAME, PREP, SHOP_FOR_WEEKDAY  # noqa: F401
 
 TZ = ZoneInfo("Asia/Jerusalem")
 
@@ -42,12 +42,59 @@ def norm_program(v: Optional[dict]) -> dict:
     for i, key in enumerate(WEEK_KEYS):
         n = (v.get("week") or {}).get(key)
         week[key] = int(n) if isinstance(n, (int, float)) and 1 <= n <= 7 else WEEKDAY_DEFAULT[(i - 1) % 7]
-    return {"targets": targets, "week": week}
+    out = {"targets": targets, "week": week}
+    deload = norm_deload(v.get("deload"))
+    if deload:
+        out["deload"] = deload
+    if minutes(v.get("trainAt")) is not None:
+        out["trainAt"] = v["trainAt"]
+    return out
+
+
+PERSON: dict = {}  # sex ("m"/"f"), goal ("lose"/"keep"/"gain") and weight from the questionnaire; store.program() fills it
+
+
+_GENDERED = re.compile(r"\[\[([^|\[\]]*)\|([^|\[\]]*)\]\]")
+
+
+def say(text: str) -> str:
+    """Hebrew addressed to the user: "[[שלח|שלחי]]" becomes the form that fits the questionnaire's answer. Texts that go out
+    before that answer avoid the question. Resolved before sending and before the chat history keeps it."""
+    return _GENDERED.sub(lambda m: m[2] if PERSON.get("sex") == "f" else m[1], text) if text and "[[" in text else text
+
+
+def goal() -> str:
+    return PERSON.get("goal") or "keep"
+
+
+DELOAD: dict = {}  # {"from", "to"}: a deload week the user approved (config/program): half the sets, same loads
+
+
+def norm_deload(v: Any) -> Optional[dict]:
+    if (isinstance(v, dict) and all(isinstance(v.get(k), str) and DATE_RE.match(v[k]) for k in ("from", "to"))
+            and v["from"] <= v["to"]):
+        return {"from": v["from"], "to": v["to"]}
+    return None
+
+
+def in_deload(ds: str) -> bool:
+    return bool(DELOAD) and DELOAD["from"] <= ds <= DELOAD["to"]
+
+
+def plan_sets(n: int, ds: str) -> int:
+    """Sets to do of an exercise planned for n sets: half (rounded up) in a deload week."""
+    return -(-n // 2) if in_deload(ds) else n
+
+
+DELOAD_LINE = "שבוע הקלה: חצי מהסטים בכל תרגיל, באותם משקלים."
 
 
 def apply_program(v: Optional[dict]) -> dict:
-    """Load config/program into TARGETS and WEEKDAY_DAY (in place, so every module sees it)."""
+    """Load config/program into TARGETS, WEEKDAY_DAY and DELOAD (in place, so every module sees it)."""
     p = norm_program(v)
+    DELOAD.clear()
+    DELOAD.update(p.get("deload") or {})
+    PROGRAM["trainAt"] = p.get("trainAt")
     for typ in ("train", "rest"):
         TARGETS[typ].update({k: (int(x) if float(x).is_integer() else x) for k, x in p["targets"][typ].items()})
     for i, key in enumerate(WEEK_KEYS):
@@ -131,7 +178,7 @@ def blank_day(date_str: str) -> dict:
         "date": date_str, "type": "rest" if cd in REST_DAYS else "train", "cycleDay": cd,
         "weight": None, "cr": [False, False], "items": [],
         "workout": {"done": False, "exercises": [], "notes": ""},
-        "notes": "", "closed": False, "atHome": False, "targetAdj": None, "plan": None,
+        "notes": "", "closed": False, "atHome": False, "targetAdj": None, "plan": None, "water": 0,
     }
 
 
@@ -185,6 +232,9 @@ def norm_day(date_str: str, v: Optional[dict]) -> dict:
         "atHome": bool(v.get("atHome")),  # the user said they stay home today, whatever the calendar says
         "targetAdj": norm_adj(v.get("targetAdj")),  # one-day target change the user approved (still day)
         "plan": v["plan"] if isinstance(v.get("plan"), list) and v["plan"] else None,
+        "water": max(0, int(v["water"])) if isinstance(v.get("water"), (int, float)) else 0,  # ml drunk today
+        # hours slept the night before (a tap on the morning buttons, or set_sleep)
+        "sleep": float(v["sleep"]) if isinstance(v.get("sleep"), (int, float)) and 0 <= v["sleep"] <= 16 else None,
     }
 
 
@@ -194,7 +244,7 @@ def is_empty(d: dict) -> bool:
     overridden = d.get("cycleDay") not in (None, cd) or d.get("type") != ("rest" if cd in REST_DAYS else "train")
     return (not overridden and not d.get("plan") and d["weight"] is None and not any(d["cr"]) and not d["items"]
             and not d["notes"] and not w["done"] and not w["exercises"] and not w["notes"] and not w.get("skipped")
-            and not d.get("targetAdj"))
+            and not d.get("targetAdj") and not d.get("water") and d.get("sleep") is None)
 
 
 def creatine_taken(d: dict) -> bool:
@@ -376,7 +426,7 @@ def workout_from_plan(days: dict[str, dict], items: list[dict], plans: dict, cd:
         prev = (history(days, L["name"], date_str) or [None])[0]
         sg = suggest(L["name"], L["muscle"], lib_for(items, L["name"]), prev)
         ex = {"name": L["name"], "muscle": L["muscle"], "sets": [
-            {"w": sg["w"] if sg else None, "r": (sg["r"] if sg and with_reps else None)} for _ in range(L["sets"])
+            {"w": sg["w"] if sg else None, "r": (sg["r"] if sg and with_reps else None)} for _ in range(plan_sets(L["sets"], date_str))
         ]}
         if L.get("ss"):
             ex["ss"] = L["ss"]
@@ -403,7 +453,7 @@ def workout_lines(days: dict[str, dict], items: list[dict], plans: dict, cd: int
         prefix = f"{group[0]['ss']}: " if j > i else "• "
         lines.append(prefix + " + ".join(parts))
         i = j + 1
-    return lines
+    return ([DELOAD_LINE] if in_deload(date_str) and lines else []) + lines
 
 
 def volume(days: dict[str, dict], end: dt.date) -> dict[str, int]:
@@ -429,13 +479,15 @@ def norm_schedule(v: Optional[dict]) -> dict[str, list[dict]]:
                 o.update(p=x["p"], f=x.get("f") or 0, c=x.get("c") or 0)
                 if isinstance(x.get("k"), (int, float)):
                     o["k"] = x["k"]
-            for key in ("away", "where", "leave", "buy", "home"):  # on-the-go meals
+            for key in ("away", "where", "leave", "buy", "home", "moved"):  # on-the-go meals; moved: why it moved today
                 if isinstance(x.get(key), str) and x[key]:
                     o[key] = x[key]
             if isinstance(x.get("home_m"), dict):
                 o["home_m"] = x["home_m"]
             if x.get("pinned"):  # time set by the user; the planner keeps it
                 o["pinned"] = True
+            if x.get("late"):  # moved by late_day: the day started late (fewer top-ups, its own reminder key)
+                o["late"] = True
             if isinstance(x.get("base"), dict):  # template version before automatic top-ups or skips
                 o["base"] = {k: x["base"][k] for k in BASE_KEYS if k in x["base"]}
             if x.get("auto"):
@@ -449,10 +501,167 @@ def norm_schedule(v: Optional[dict]) -> dict[str, list[dict]]:
 def day_plan(schedule: dict, day: dict) -> list[dict]:
     if day.get("plan"):
         return norm_schedule({"train": day["plan"]})["train"]
-    return schedule[day["type"]]
+    return meal_template(schedule, day["type"], day.get("date") or "")
 
 
-MORNING_START = 9 * 60  # the user prefers training in the morning, from 09:00
+# ---------- foods the user can't eat for a while (config/avoid) ----------
+# {items: [{word, until, why?}]}: no plan, top-up or on-the-go meal the bot builds carries the word until
+# that day (inclusive). Loaded by store.program() with the targets.
+AVOID: list[dict] = []
+# A word matches at the start of a Hebrew word, after an optional one-letter prefix (ובננה, ותפוח).
+_PREFIX = r"(?<![א-ת])[ובלהמכש]?"
+# Foods whose word needs a tighter match (תפוח, not תפוחי אדמה).
+AVOID_MATCH = {"תפוח": re.compile(_PREFIX + r"תפוח(?:ים)?(?![א-ת])(?!\s*אדמה)")}
+
+
+def _swap_dates(m):  # a date ~0.2 g protein, 18 g carbs, 73 kcal; a tablespoon of silan (20 g) ~16 g carbs, 60 kcal
+    n = int(m.group(1))
+    return f"{n} כפות סילאן", (-0.2 * n, 0.0, -2.0 * n, -13.0 * n)
+
+
+def _swap_apple_cakes(m):  # an apple and corn cakes → soft oat porridge with about the same calories
+    n = int(m.group(1))
+    p, f, c, k = 0.5 + 0.6 * n, 0.3 + 0.2 * n, 25 + 6.6 * n, 95 + 31 * n
+    g = max(30, int(round(k / 3.89 / 5)) * 5)  # oats per gram: 0.17 p, 0.069 f, 0.66 c, 3.89 kcal
+    return f"דייסה רכה מ-{g} ג׳ שיבולת שועל במים", (0.17 * g - p, 0.069 * g - f, 0.66 * g - c, 3.89 * g - k)
+
+
+_APPLE_CAKES = re.compile(r"(?<![א-ת])תפוח,\s*(\d+)\s*פריכיות תירס")
+# How a template meal drops an avoided food: [(pattern, match -> (replacement, (p, f, c, kcal) change))], in order.
+# A banana is about 1.1 g protein, 0.3 g fat, 27 g carbs, 105 kcal; a tablespoon of honey 17 g carbs, 64 kcal.
+AVOID_SWAPS = {
+    "תמר": [(re.compile(r"(\d+)\s*תמרים"), _swap_dates)],
+    "בננ": [(re.compile(r"(?<![א-ת])([ובלהמכש]?)בננה(?![א-ת])"),
+             lambda m: (m.group(1) + "2 כפות סילאן", (-1.1, -0.3, 5.0, 15.0)))],
+    "תפוח": [(_APPLE_CAKES, _swap_apple_cakes)],
+    "פריכ": [(_APPLE_CAKES, _swap_apple_cakes)],
+    "דבש": [(re.compile(r"כף דבש"), lambda m: ("כף סילאן", (0.0, 0.0, -1.0, -4.0))),
+            (re.compile(r"דבש"), lambda m: ("סילאן", (0.0, 0.0, 0.0, 0.0)))],
+}
+
+
+def apply_avoid(v: Optional[dict]) -> list[dict]:
+    AVOID[:] = [{"word": str(x.get("word") or "").strip(), "until": str(x.get("until") or "").strip(),
+                 "why": str(x.get("why") or "").strip()}
+                for x in (v or {}).get("items") or [] if str(x.get("word") or "").strip()]
+    return list(AVOID)
+
+
+def avoided_words(ds: str) -> list[str]:
+    ds = ds or today().isoformat()
+    return [a["word"] for a in AVOID if not a["until"] or ds <= a["until"]]
+
+
+def has_avoided(text: str, ds: str) -> bool:
+    """The text names a food the user avoids on that day (the word at the start of a Hebrew word: תמר → תמרים)."""
+    return any((AVOID_MATCH.get(w) or re.compile(_PREFIX + re.escape(w))).search(text or "")
+               for w in avoided_words(ds))
+
+
+def avoid_swap(x: dict, words: list[str]) -> dict:
+    """A template meal without the avoided foods that have a known swap (3 dates → 3 tablespoons of silan)."""
+    if "p" not in x:
+        return x
+    for w in words:
+        for pat, fn in AVOID_SWAPS.get(w, []):
+            for _ in range(3):
+                m = pat.search(x.get("d") or "")
+                if not m:
+                    break
+                text, deltas = fn(m)
+                x["d"] = x["d"][:m.start()] + text + x["d"][m.end():]
+                for key, delta in zip(("p", "f", "c", "k"), deltas):
+                    if key in x:
+                        x[key] = round(max(0.0, x[key] + delta), 1)
+    return x
+
+
+def meal_template(schedule: dict, typ: str, ds: str) -> list[dict]:
+    """The meal template for a day type, with the foods the user avoids on that date swapped out."""
+    words = avoided_words(ds)
+    if not words:
+        return schedule[typ]
+    return [avoid_swap(dict(x), words) if x.get("kind") == "meal" else x for x in schedule[typ]]
+
+
+MORNING_START = 9 * 60
+PROGRAM: dict = {}  # trainAt: "HH:MM", when they usually train (the questionnaire, or set_week)
+
+
+def train_at() -> int:
+    return minutes(PROGRAM.get("trainAt")) or MORNING_START
+
+
+# ---------- water ----------
+# Drinks a day, ml. EFSA 2010: adequate total water is 2.5 L a day for men and 2.0 L for women, about 80% of it from
+# drinks; training adds the sweat to replace. Creatine needs no extra water: it works through saturation,
+# and the water it pulls into the muscle is not dehydration (nutrition.md).
+WATER_REST, WATER_TRAINING = {"m": 2000, "f": 1600}, 500
+WATER_DAY_END = 22 * 60  # the target should be reached by about 22:00
+_WATER_RE = re.compile(r"(\d{2,4})\s*מ[״\"']?ל\s+מים")
+
+
+def water_target(day: dict) -> int:
+    return WATER_REST.get(PERSON.get("sex"), 2000) + (0 if day.get("type") == "rest" else WATER_TRAINING)
+
+
+def meal_water(x: dict) -> int:
+    """Water mixed into a planned meal, e.g. a shake "ב-300 מ״ל מים" (counts toward the day's water)."""
+    m = _WATER_RE.search(x.get("d") or "")
+    return int(m.group(1)) if m else 0
+
+
+def water_behind(day: dict, now_min: int, wake_min: int) -> int:
+    """How many ml the day trails an even pace from waking to WATER_DAY_END (0 when on pace)."""
+    span = max(60, WATER_DAY_END - wake_min)
+    frac = min(1.0, max(0.0, (now_min - wake_min) / span))
+    return max(0, round(water_target(day) * frac) - (day.get("water") or 0))
+
+
+# ---------- following the calendar during the day ----------
+
+def clash(busy: list[tuple], s: int, e: int, travel: int = 0) -> Optional[tuple]:
+    """The first busy (start, end, title) that overlaps s-e (with travel on both sides), or None."""
+    return next((b for b in busy if b[0] < e + travel and s - travel < b[1]), None)
+
+
+def reconcile_busy(plan: list[dict], busy: list[tuple], now_min: int, train_start: Optional[int] = None,
+                   duration: int = 90) -> list[str]:
+    """A coming meal that now falls inside a meeting moves to the nearest free time (in place).
+
+    busy: (start, end, title) of today's events, the gym excluded. Meals the user pinned, eaten-out (away)
+    meals, skipped meals and the pre/post-workout shakes stay. Returns Hebrew lines of what moved.
+    """
+    fixed = {"לפני האימון", "אחרי האימון"}
+    wake = next((minutes(x["t"]) for x in plan if x["kind"] == "wake"), 0) or 0
+    blocked = [(b[0], b[1]) for b in busy]
+    if train_start is not None:
+        blocked.append((train_start - 90, train_start + duration + 15))
+    changes = []
+    for x in sorted((x for x in plan if x["kind"] == "meal"), key=lambda x: minutes(x["t"]) or 0):
+        m = minutes(x["t"])
+        if (m is None or m <= now_min or "p" not in x or x.get("pinned") or x.get("away") or x["n"] in fixed):
+            continue
+        hit = next((b for b in busy if b[0] <= m < b[1]), None)
+        if hit is None:
+            continue
+        others = [minutes(y["t"]) for y in plan if y is not x and y["kind"] == "meal" and "p" in y and minutes(y["t"]) is not None]
+        shakes = [minutes(y["t"]) for y in plan if y["kind"] == "meal" and y["n"] in fixed]
+
+        def ok(t: int) -> bool:
+            return (max(wake + 15, now_min + 15) <= t <= 23 * 60 and not any(b0 <= t < b1 for b0, b1 in blocked)
+                    and all(abs(t - o) >= 75 for o in others if o not in shakes) and all(abs(t - o) >= 45 for o in shakes))
+        # After the meeting first (food can wait), then earlier if that is still ahead of us.
+        cands = [hit[1] + d for d in range(0, 121, 15)] + [hit[0] - d for d in range(15, 121, 15)]
+        best = next((t for t in cands if ok(t)), None)
+        if best is None:
+            continue
+        old = x["t"]
+        x["t"] = hm(best)
+        x["moved"] = f"מ-{old}, בגלל {hit[2]}" if hit[2] else f"מ-{old}"
+        changes.append(f"{old} {x['n']}: זז ל-{x['t']} ({hit[2] or 'פגישה'})")
+    plan.sort(key=lambda x: minutes(x["t"]) if minutes(x["t"]) is not None else 9999)
+    return changes
 
 
 def find_slot(busy: list[tuple[int, int]], d: dt.date, preferred: int = MORNING_START, duration: int = 90,
@@ -472,7 +681,7 @@ def find_slot(busy: list[tuple[int, int]], d: dt.date, preferred: int = MORNING_
 
 def build_plan(template: list[dict], train_start: Optional[int], duration: int,
                busy: list[tuple[int, int]], away: Optional[list[dict]] = None,
-               pins: Optional[list[dict]] = None) -> list[dict]:
+               pins: Optional[list[dict]] = None, ds: str = "") -> list[dict]:
     """Template for the day, with the workout moved and meals kept out of busy blocks.
 
     pins: plan items the user set by hand; they keep their time and content and the rest fits around them.
@@ -529,7 +738,7 @@ def build_plan(template: list[dict], train_start: Optional[int], duration: int,
                             and all(abs(t - p) >= 45 for p in shakes))
                 at = next((t for d in range(0, 121, 15) for t in (m - d, m + d) if spaced(t)), m)
                 x["t"] = hm(at)
-                make_away(x, out(at) or win)
+                make_away(x, out(at) or win, ds)
                 placed.append(at)
                 continue
         else:
@@ -542,9 +751,9 @@ def build_plan(template: list[dict], train_start: Optional[int], duration: int,
 
 # ---------- rebalancing the rest of the day ----------
 
-TOPUPS = [  # (name, p, f, c, kcal) — simple carb-heavy additions the user already eats
-    ("חצי מנת גיינר", 13.6, 2.2, 54.3, 294),
+TOPUPS = [  # (name, p, f, c, kcal) — simple carb-heavy additions that need no cooking
     ("3 תמרים", 0.6, 0.0, 54.0, 220),
+    ("50 ג׳ שיבולת שועל", 8.5, 3.5, 33.0, 195),
     ("150 ג׳ אורז מבושל", 4.0, 0.5, 42.0, 190),
     ("כף דבש", 0.0, 0.0, 17.0, 64),
 ]
@@ -658,17 +867,20 @@ def rebalance(day: dict, plan: list[dict], now_min: int, kcal_tol: int = 150, p_
         gap_k -= SCOOP[4]
         gap_p -= SCOOP[1]
         changes.append(f"{x['t']} {x['n']}: הוספתי {SCOOP[0]} (חסר חלבון)")
-    for _ in range(3):
+    late = any(x.get("late") for x in plan)  # a squeezed day: protein first, at most one top-up (no chasing the target)
+    if goal() == "lose":
+        kcal_tol = 300  # someone losing weight isn't pushed to fill a small gap
+    for _ in range(1 if late or goal() == "lose" else 3):
         if gap_k <= kcal_tol:
             break
         def free(t):  # meals that don't have this top-up yet: never two of the same on one meal
             return [x for x in future if "p" in x and t[0] not in x.get("d", "")]
-        fits = [t for t in TOPUPS if t[4] <= gap_k + 100 and free(t)] or [t for t in TOPUPS[::-1] if free(t)][:1]
+        tops = [t for t in TOPUPS if not has_avoided(t[0], day.get("date") or "")]
+        fits = [t for t in tops if t[4] <= gap_k + 100 and free(t)] or [t for t in tops[::-1] if free(t)][:1]
         if not fits:
             break
         name, p, f, c, k = max(fits, key=lambda t: t[4])
-        post = next((x for x in free((name,)) if x["n"] == "אחרי האימון"), None)
-        target = post if name == "חצי מנת גיינר" and post else min(free((name,)), key=kcal)
+        target = min(free((name,)), key=kcal)
         _add(target, name, p, f, c, k)
         gap_k -= k
         changes.append(f"{target['t']} {target['n']}: הוספתי {name}")
@@ -704,6 +916,212 @@ def behind(day: dict, plan: list[dict], now_min: int) -> dict:
     due = [x for x in plan if x["kind"] == "meal" and "p" in x and (minutes(x["t"]) or 0) <= now_min]
     t = totals(day)
     return {"k": sum(kcal(x) for x in due) - t["k"], "p": sum(x["p"] for x in due) - t["p"], "logged": len(day["items"])}
+
+
+# ---------- a day that started late or fell apart ----------
+
+LATE_GAP = 120  # minutes between meals on a squeezed day
+LATE_LAST = 23 * 60 + 30  # the plan never runs past midnight
+LATE_HOURS = 6 * 60  # the default bedtime is at least this long after the first meal
+WORKOUT_MEALS = ("לפני האימון", "אחרי האימון")
+
+
+def missed_meals(day: dict, plan: list[dict], now_min: int) -> int:
+    """Planned meals whose time has passed and that nothing logged matches."""
+    done = logged_plan_names(day)
+    return sum(1 for x in plan if x["kind"] == "meal" and "p" in x and (minutes(x["t"]) or 0) <= now_min
+               and x["n"] not in done)
+
+
+def late_day(day: dict, plan: list[dict], start_min: int, bed_min: Optional[int] = None) -> tuple[list[dict], list[str]]:
+    """Fit the meals not eaten yet, missed ones too, into the hours left: one every LATE_GAP minutes from start_min
+    to bed. The planned snacks go first when they don't fit, then the smallest meal joins its neighbour. Meals
+    around a workout still ahead, on-the-go meals and meals the user pinned ahead stay. The target stays: rebalance
+    then adds protein and at most one top-up. Returns (plan, ["HH:MM name", ...])."""
+    plan = [dict(x) for x in plan]
+    for x in plan:
+        if x.get("base") or x.get("auto"):
+            restore(x)  # back to the template meal: rebalance re-fits it afterwards
+    done = logged_plan_names(day)
+    start = -(-start_min // 15) * 15
+    train = next((x for x in plan if x["kind"] == "train"), None) if day["type"] == "train" else None
+    t0 = minutes(train["t"]) if train else None
+    ahead = t0 is not None and t0 > start
+    blocked = [(t0 - 90, t0 + 105)] if ahead else []
+
+    def stays(x: dict) -> bool:
+        m = minutes(x["t"]) or 0
+        return bool(x.get("away")) or (ahead and x["n"] in WORKOUT_MEALS) or (bool(x.get("pinned")) and m >= start)
+
+    meals = [x for x in plan if x["kind"] == "meal" and "p" in x and x["n"] not in done]
+    fixed = [minutes(x["t"]) or 0 for x in meals if stays(x)]
+    movable = [x for x in meals if not stays(x)]
+    last = max((minutes(x["t"]) or 0 for x in plan if x["kind"] == "meal"), default=22 * 60)
+    bed = min(LATE_LAST, bed_min if bed_min is not None else max(last, start + LATE_HOURS))
+    slots, t = [], start
+    while t <= bed:
+        if any(b0 <= t < b1 for b0, b1 in blocked) or any(abs(t - f) < 60 for f in fixed):
+            t += 15
+            continue
+        slots.append(t)
+        t += LATE_GAP
+    if not slots:
+        return plan, []
+    for n in CUTTABLE:  # the planned snacks give way first
+        if len(movable) <= len(slots):
+            break
+        x = next((y for y in movable if y["n"] == n), None)
+        if x is not None:
+            mark_skipped(x, "מדלגים היום: היום התחיל מאוחר")
+            movable.remove(x)
+    while len(movable) > len(slots):  # still too many: the smallest meal joins its neighbour
+        i = min(range(len(movable)), key=lambda j: kcal(movable[j]))
+        a = movable.pop(i)
+        b = movable[min(i, len(movable) - 1)]
+        k = kcal(a) + kcal(b)
+        b.pop("base", None)
+        b["d"] = f"{b.get('d') or b['n']} + {a['n']}: {a.get('d') or ''}".rstrip(": ")
+        b["p"], b["f"], b["c"], b["k"] = (round(b["p"] + a["p"], 1), round(b["f"] + a["f"], 1),
+                                          round(b["c"] + a["c"], 1), round(k))
+        mark_skipped(a, f"צורף ל{b['n']}")
+    if len(movable) > 1 and len(movable) < len(slots):  # spread them over the hours left
+        slots = [slots[round(i * (len(slots) - 1) / (len(movable) - 1))] for i in range(len(movable))]
+    moved = []
+    for x, at in zip(movable, slots):
+        x["t"], x["pinned"], x["late"] = hm(at), True, True
+        moved.append(f"{x['t']} {x['n']}")
+    plan.sort(key=lambda x: minutes(x["t"]) if minutes(x["t"]) is not None else 9999)
+    return plan, moved
+
+
+# ---------- the weekly review ----------
+
+TREND_DAYS = 28
+FALLEN = 0.8  # a day under 80% of its calorie target, or with nothing logged, counts as fallen
+SLEEP_SHORT = 6  # hours: under this is a short night (the bot offers a lighter workout)
+DELOAD_WEEKS = 6  # SKILL.md: a deload every 6-8 weeks
+AUTO_LOGGED = "נרשם אוטומטית"  # the 21:30 job's note on a workout filled in from the plan
+
+
+def fallen_day(d: dict) -> bool:
+    return not d["items"] or totals(d)["k"] < FALLEN * day_target(d)["k"]
+
+
+def weight_trend(days: dict[str, dict], end: dt.date, n_days: int = TREND_DAYS) -> Optional[dict]:
+    """Least-squares slope of the morning weights over the last n_days (end included), in kg a week.
+    A weigh-in the morning after a day with under half the target eaten is left out: that drop is food and water.
+    None with fewer than 10 weigh-ins or under two weeks between the first and the last."""
+    lo = end - dt.timedelta(days=n_days - 1)
+    pts = []
+    for k in sorted(days):
+        d = parse_date(k)
+        if not lo <= d <= end or days[k]["weight"] is None:
+            continue
+        prev = days.get((d - dt.timedelta(days=1)).isoformat())
+        if prev is not None and (not prev["items"] or totals(prev)["k"] < 0.5 * day_target(prev)["k"]):
+            continue
+        pts.append((d.toordinal(), days[k]["weight"]))
+    if len(pts) < 10 or pts[-1][0] - pts[0][0] < 14:
+        return None
+    mx = sum(x for x, _ in pts) / len(pts)
+    my = sum(y for _, y in pts) / len(pts)
+    slope = sum((x - mx) * (y - my) for x, y in pts) / sum((x - mx) ** 2 for x, _ in pts)
+    return {"kg_week": round(slope * 7, 2), "weigh_ins": len(pts), "avg": round(my, 1)}
+
+
+def real_sessions(days: dict[str, dict], name: str, before: str) -> list[dict]:
+    """Sessions of an exercise the user did, newest first: not filled in from the plan and left unconfirmed (a tap on
+    "done as planned" counts), and not in a deload week."""
+    out = []
+    for h in history(days, name, before):
+        w = days[h["date"]]["workout"]
+        if (not w["done"] and (w.get("fromPlan") or AUTO_LOGGED in (w.get("notes") or ""))) or in_deload(h["date"]):
+            continue
+        out.append(h)
+    return out
+
+
+def stalled_lifts(days: dict[str, dict], items: list[dict], plans: dict, before: str) -> list[dict]:
+    """Exercises in the plan whose last 3 reported sessions show no progress ("stuck"), or that are 2+ reps over
+    the range at the same load as 3 sessions ago ("over": the next load may be a big jump on that machine)."""
+    names: list[str] = []
+    for cd in sorted(plans):
+        for L in lib_day(items, plans, cd):
+            if L["name"] not in names:
+                names.append(L["name"])
+    out = []
+    for n in names:
+        s = real_sessions(days, n, before)[:3]
+        if len(s) < 3:
+            continue
+        new, old = s[0]["sets"], s[-1]["sets"]
+        wn, wo = work_weight(new), work_weight(old)
+        if wn <= 0:
+            continue
+        rn = max(x["r"] for x in new if x["w"] == wn)
+        ro = max(x["r"] for x in old if x["w"] == wo)
+        hi = (lib_for(items, n) or {}).get("hi", 12)
+        if wn == wo and rn >= hi + 2:  # reps keep piling up at one load: the jump to the next one is the problem
+            out.append({"name": n, "w": wn, "r": rn, "why": "over"})
+        elif wn < wo or (wn == wo and rn <= ro):
+            out.append({"name": n, "w": wn, "r": rn, "why": "stuck"})
+    return out
+
+
+def week_band(kg: float) -> tuple[float, float]:
+    """The weekly weight change that counts as on track, in kg. Losing: 0.25% to 1% of body weight a week, the pace
+    that keeps muscle; gaining: a lean bulk's 0.1 to 0.4; keeping: up to 0.2 either way."""
+    return {"gain": (0.1, 0.4), "keep": (-0.2, 0.2)}.get(goal()) or (round(-0.01 * kg, 2), round(-0.0025 * kg, 2))
+
+
+def weekly_review(days: dict[str, dict], today_d: dt.date, items: list[dict], plans: dict,
+                  skip: frozenset = frozenset(), floor: float = 0) -> dict:
+    """Sunday's review: the 4-week weight trend against the user's goal, how the eating went, stalled lifts, and one
+    proposal at most.
+
+    Over the band: 150 kcal less (when losing or keeping, only if they logged and ate close to the target: otherwise the
+    extra is in what wasn't logged, not in the target), and never under floor. Under the band: 200 kcal more if they ate
+    close to the target. A deload after 6 weeks of steady training. skip: kinds not to offer now (declined lately, or a
+    calorie change too recent to judge)."""
+    ds = today_d.isoformat()
+    trend = weight_trend(days, today_d)
+    start = parse_date(min((k for k, d in days.items() if k <= ds and not is_empty(d)), default=ds))  # their first day here
+    past = [(today_d - dt.timedelta(days=i)).isoformat() for i in range(1, TREND_DAYS + 1)]
+    past = [k for k in past if parse_date(k) >= start]
+    logged = [days[k] for k in past if k in days and days[k]["items"]]
+    eat = round(100 * sum(totals(d)["k"] / day_target(d)["k"] for d in logged) / len(logged)) if logged else None
+    fallen = [k for k in past if fallen_day(days.get(k) or blank_day(k))]
+    week = past[:7]
+    steady = eat is not None and eat >= 95 and len(fallen) <= 2
+    on_target = eat is not None and eat <= 105 and len(logged) >= 0.85 * len(past)
+    last = DELOAD.get("to")
+    since = max(start, parse_date(last) + dt.timedelta(days=1)) if last else start
+    weeks = max(0, (today_d - since).days // 7)
+    trained = sum(1 for k in days if since.isoformat() <= k <= ds and has_workout(days[k]))
+    deload_due = weeks >= DELOAD_WEEKS and trained >= 2 * weeks and not in_deload(ds) and not (DELOAD and DELOAD["from"] > ds)
+    tomorrow = today_d + dt.timedelta(days=1)
+    lo, hi = week_band(trend["avg"] if trend else 70)
+    options, at_floor = [], False
+    if trend and trend["kg_week"] > hi and (goal() == "gain" or on_target):
+        if min(TARGETS[t]["k"] for t in ("train", "rest")) - 150 >= floor:
+            options.append({"kind": "cut", "k": -150, "c": -38})
+        else:
+            at_floor = True
+    if trend and trend["kg_week"] < lo and steady:
+        options.append({"kind": "add", "k": 200, "c": 50})
+    if deload_due:
+        options.append({"kind": "deload", "from": tomorrow.isoformat(),
+                        "to": (tomorrow + dt.timedelta(days=6)).isoformat(), "weeks": weeks,
+                        "first": not last})
+    proposal = next((o for o in options if o["kind"] not in skip), None)
+    nights = [days[k]["sleep"] for k in [ds] + past[:6] if k in days and days[k].get("sleep") is not None]
+    sleep = ({"avg": round(sum(nights) / len(nights), 1), "nights": len(nights),
+              "short": sum(1 for h in nights if h < SLEEP_SHORT)} if nights else None)
+    return {"date": ds, "goal": goal(), "band": (lo, hi), "trend": trend, "eat_pct": eat, "logged_days": len(logged),
+            "days": len(past), "fallen": sorted(fallen), "fallen_week": sorted(k for k in fallen if k in week),
+            "steady": steady, "on_target": on_target, "at_floor": at_floor,
+            "stalled": stalled_lifts(days, items, plans, ds)[:3], "deload_weeks": weeks, "proposal": proposal,
+            "sleep": sleep}
 
 
 # ---------- motivation: streaks, the day's key lift, progress ----------
@@ -852,11 +1270,13 @@ AWAY_WORDS = ("הופעה", "אירוע", "חתונה", "מסעד", "סידור"
 NOT_A_PLACE = ("http", "zoom", "meet.google", "teams", "פגישת")
 # Easy to carry, from food the user has at home: (name, p, f, c, kcal)
 PORTABLE = [
-    ("שייקר: סקופ חלבון + 75 ג׳ גיינר (אבקה יבשה, מים בדרך)", 38.6, 3.2, 56.3, 411),
+    ("שייקר: סקופ חלבון במים + 3 תמרים", 30.4, 0.5, 55.5, 350),
     ("יוגורט חלבון (200 ג׳) + בננה", 21.3, 6.4, 39.0, 295),
     ("חטיף חלבון + תפוח", 20.0, 7.0, 42.0, 310),
     ("3 תמרים + 30 ג׳ אגוזים", 5.0, 18.0, 58.0, 410),
     ("2 פריכיות עם שקיק חמאת בוטנים + בננה", 5.0, 8.5, 43.0, 270),
+    ("שייקר: סקופ חלבון במים + בקבוק מיץ 330 מ״ל", 31.3, 1.0, 35.5, 280),  # orange juice ~1.5/0.5/34/150
+    ("יוגורט סויה חלבון (200 ג׳) + בקבוק מיץ 330 מ״ל", 21.7, 6.6, 46.0, 340),
 ]
 
 
@@ -933,25 +1353,30 @@ def away_windows(events: list[dict], d: dt.date, travel: Optional[dict] = None, 
              "title": " ואז ".join(w["titles"]), "location": w["location"]} for w in raw]
 
 
-def pick_portable(p: float, k: float) -> tuple:
-    return min(PORTABLE, key=lambda o: abs(o[4] - k) / 100 + abs(o[1] - p) / 8)
+def pick_portable(p: float, k: float, ds: str = "") -> tuple:
+    opts = [o for o in PORTABLE if not has_avoided(o[0], ds)] or [("משהו קל לקחת שמתאים לך", 20.0, 8.0, 35.0, 290)]
+    return min(opts, key=lambda o: abs(o[4] - k) / 100 + abs(o[1] - p) / 8)
 
 
-def buy_text(kcal_: float, location: str) -> str:
+def buy_text(kcal_: float, location: str, ds: str = "") -> str:
     where = f" באזור {location}" if location else ""
     if kcal_ >= 450:
+        shop = [w for w in ("סלט עוף מוכן", "פריכיות", "משקה חלבון צמחי") if not has_avoided(w, ds)]
         return (f"או לקנות{where}: שווארמה עוף בצלחת עם אורז, חזה עוף על הגריל עם אורז או תפוחי אדמה, "
-                "או סושי סלמון (12–16 יחידות). מסופר: סלט עוף מוכן, פריכיות ומשקה חלבון צמחי.")
-    return f"או לקנות{where} בסופר או בקיוסק: משקה חלבון צמחי ובננה, או חטיף חלבון ותפוח."
+                f"או סושי סלמון (12–16 יחידות). מסופר: {', '.join(shop[:-1])} ו{shop[-1]}.")
+    small = [o for o in ("משקה חלבון צמחי ובננה", "חטיף חלבון ותפוח", "משקה חלבון צמחי ובקבוק מיץ")
+             if not has_avoided(o, ds)]
+    return f"או לקנות{where} בסופר או בקיוסק: {', או '.join(small[:2])}."
 
 
-def retime_away(plan: list[dict], windows: list[dict], min_shift: int = 0) -> dict[str, str]:
+def retime_away(plan: list[dict], windows: list[dict], min_shift: int = 0, only: Optional[set] = None) -> dict[str, str]:
     """Set each away item's 'leave' from the matching window (same outing title, else the window
     that contains the item's time), when it moves by at least min_shift minutes.
+    only: outing titles to touch (the traffic check passes the departures that are due).
     Changes plan in place; returns {title: leave} for what moved."""
     moved = {}
     for x in plan:
-        if not x.get("away"):
+        if not x.get("away") or (only is not None and x["away"] not in only):
             continue
         m = minutes(x["t"])
         win = next((w for w in windows if w["title"] == x["away"]), None) or \
@@ -966,7 +1391,8 @@ def retime_away(plan: list[dict], windows: list[dict], min_shift: int = 0) -> di
 AWAY_KEYS = ("away", "where", "leave", "buy", "home", "home_m")
 
 
-def reconcile_away(plan: list[dict], windows: list[dict], now_min: int, template: Optional[list[dict]] = None) -> list[str]:
+def reconcile_away(plan: list[dict], windows: list[dict], now_min: int, template: Optional[list[dict]] = None,
+                   ds: str = "") -> list[str]:
     """Bring a saved plan in line with today's calendar, in place. Returns what changed (Hebrew).
 
     An on-the-go meal whose outing is gone goes back to its home version, even if its time has
@@ -998,18 +1424,84 @@ def reconcile_away(plan: list[dict], windows: list[dict], now_min: int, template
                 x.pop(k, None)
         elif (win is not None and m > now_min and x["kind"] == "meal" and "p" in x
               and not x.get("pinned") and x["n"] not in ("לפני האימון", "אחרי האימון")):
-            make_away(x, win)
+            make_away(x, win, ds)
             changes.append(f"{x['t']} {x['n']}: בדרך ({win['title']})")
     return changes
 
 
-def make_away(x: dict, win: dict) -> None:
+def make_away(x: dict, win: dict, ds: str = "") -> None:
     """Turn a planned meal into its on-the-go version, keeping what it replaced."""
     k0, p0 = kcal(x), x["p"]
-    name, p, f, c, k = pick_portable(p0, k0)
+    name, p, f, c, k = pick_portable(p0, k0, ds)
     x["home_m"] = {key: x[key] for key in ("p", "f", "c", "k") if key in x}
     x["home"] = x.get("d", "")
     x["d"] = f"בדרך ({win['title']}): {name}"
     x["p"], x["f"], x["c"], x["k"] = p, f, c, k
     x["away"], x["where"], x["leave"] = win["title"], win["location"], hm(win["s"])
-    x["buy"] = buy_text(k0, win["location"])
+    x["buy"] = buy_text(k0, win["location"], ds)
+
+
+# ---------- recipes (config/recipes) ----------
+
+RECIPE_PORTIONS = (0.5, 1, 1.5, 2, 2.5, 3)  # servings offered for one meal
+
+
+def norm_recipes(v: Optional[dict]) -> list[dict]:
+    """config/recipes: {items: [{id, name, servings, p, f, c, k?, minutes?, tags, ingredients, steps, url?, note?, rating?, added}]}.
+
+    The user's recipe book. p, f, c (and k, when it comes from a source) are for one serving; servings is how many
+    the whole recipe makes; ingredients carry the amounts for the whole recipe.
+    """
+    out: list[dict] = []
+    for r in (v or {}).get("items") or []:
+        name = str(r.get("name") or "").strip()
+        if not name:
+            continue
+        o = {"id": int(r.get("id") or 0), "name": name, "servings": float(r.get("servings") or 1) or 1.0,
+             "p": float(r.get("p") or 0), "f": float(r.get("f") or 0), "c": float(r.get("c") or 0),
+             "tags": [str(t).strip() for t in r.get("tags") or [] if str(t).strip()],
+             "ingredients": [str(t).strip() for t in r.get("ingredients") or [] if str(t).strip()],
+             "steps": [str(t).strip() for t in r.get("steps") or [] if str(t).strip()],
+             "added": str(r.get("added") or "")}
+        if r.get("k") is not None:
+            o["k"] = float(r["k"])
+        if r.get("minutes"):
+            o["minutes"] = int(r["minutes"])
+        if r.get("rating"):
+            o["rating"] = max(1, min(5, int(r["rating"])))
+        for key in ("url", "note"):
+            if str(r.get(key) or "").strip():
+                o[key] = str(r[key]).strip()
+        out.append(o)
+    return out
+
+
+def recipe_portion(r: dict, budget: dict) -> dict:
+    """How much of a recipe fits a meal: the number of servings (halves, 0.5 to 3) whose calories land closest
+    to the budget without passing it by more than 10%, with that portion's macros and what the budget still
+    lacks after it (negative = over)."""
+    k1 = kcal(r)
+    ok = [n for n in RECIPE_PORTIONS if n * k1 <= budget["k"] * 1.1] or [RECIPE_PORTIONS[0]]
+    n = min(ok, key=lambda x: abs(x * k1 - budget["k"]))
+    got = {"k": round(n * k1), "p": round(n * r["p"]), "f": round(n * r["f"]), "c": round(n * r["c"])}
+    return {"servings": n, **got, "short": {key: round(budget[key] - got[key]) for key in ("k", "p", "f", "c")}}
+
+
+def recipe_miss(portion: dict, budget: dict) -> float:
+    """Lower is a better fit: the calorie and protein gaps as shares of the budget, and fat over the budget
+    counted too (the fat target is the one that is easy to pass)."""
+    def share(key: str) -> float:
+        return abs(portion["short"][key]) / budget[key] if budget[key] > 0 else 1.0
+    over_fat = max(0, -portion["short"]["f"]) / budget["f"] if budget["f"] > 0 else (1.0 if portion["f"] else 0.0)
+    return round(share("k") + share("p") + over_fat, 3)
+
+
+def meal_budget(day: dict, plan: list[dict], meal: Optional[str] = None) -> dict:
+    """What a recipe should cover: the named planned meal's macros when it is still in the plan, never more
+    than what is left today; without a meal, everything that is left today."""
+    left = {k: max(0.0, v) for k, v in remaining(day).items()}
+    hit = next((x for x in plan if meal and x["n"] == meal and x["kind"] == "meal" and "p" in x), None)
+    if hit is None:
+        return {"for": "left today", **{k: round(v) for k, v in left.items()}}
+    want = {"k": kcal(hit), "p": hit["p"], "f": hit["f"], "c": hit["c"]}
+    return {"for": f"{hit['t']} {hit['n']}", **{k: round(min(want[k], left[k]) if left["k"] > 0 else want[k]) for k in want}}

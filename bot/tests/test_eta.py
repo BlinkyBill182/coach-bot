@@ -121,6 +121,37 @@ def test_traffic_check_moves_leave_only_past_5_min(monkeypatch, store):
     assert asyncio.run(planner.traffic_check(store, cal, D, 12 * 60 + 41)) == []  # the new time was just checked
 
 
+def test_traffic_check_leaves_a_past_outing_alone(monkeypatch, store):
+    """Seen live: at 18:40 the check for the evening outing re-timed a morning appointment too
+    and sent "לצאת ב-10:55 במקום 10:40" for a departure that was long gone."""
+    ds = D.isoformat()
+    day = store.day(ds)
+    day["plan"] = [
+        {"t": "11:00", "n": "ארוחת בוקר", "d": "בדרך: x", "kind": "meal", "p": 20, "f": 5, "c": 30,
+         "away": "פגישה", "where": "Netanya", "leave": "10:40"},
+        {"t": "20:00", "n": "ארוחת ערב", "d": "בדרך: y", "kind": "meal", "p": 30, "f": 10, "c": 60,
+         "away": "ארוחה משפחתית", "where": "Haifa", "leave": "19:40"},
+    ]
+    store.save_day(day)
+    cal = FakeCal([ev("פגישה", "11:15", "12:15", "Netanya"), ev("ארוחה משפחתית", "20:00", "23:00", "Haifa")])
+    stub_waze(monkeypatch, 20)  # the first would now say 10:55, the evening stays 19:40
+    assert asyncio.run(planner.traffic_check(store, cal, D, 18 * 60 + 40)) == []
+    assert [x["leave"] for x in store.day(ds)["plan"]] == ["10:40", "19:40"]
+
+
+def test_a_reply_carries_the_quoted_message(monkeypatch, tmp_path):
+    monkeypatch.setenv("TELEGRAM_TOKEN", "1:x")
+    monkeypatch.setenv("OWNER_ID", "42")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "q.db"))
+    monkeypatch.setenv("GOOGLE_TOKEN", str(tmp_path / "none.json"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    bot = importlib.import_module("coach.bot")
+    q = SimpleNamespace(text="🚗 הכביש פנוי יותר: לצאת ב-10:55 במקום 10:40", caption=None)
+    assert bot.with_quote(SimpleNamespace(reply_to_message=q), "מה הכוונה") == \
+        "[בתגובה להודעה: «🚗 הכביש פנוי יותר: לצאת ב-10:55 במקום 10:40»]\nמה הכוונה"
+    assert bot.with_quote(SimpleNamespace(reply_to_message=None), "71.0") == "71.0"
+
+
 def test_live_location_is_forwarded(monkeypatch, tmp_path):
     monkeypatch.setenv("TELEGRAM_TOKEN", "1:x")
     monkeypatch.setenv("OWNER_ID", "1234567")

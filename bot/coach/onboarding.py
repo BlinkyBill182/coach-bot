@@ -15,9 +15,10 @@ The exercise plan, the week and the meal template don't change here; a different
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
-from . import domain
+from . import domain, menu, movement
 from .store import Store
 from .tools import ToolRunner
 
@@ -28,19 +29,21 @@ SEX = {"m": "גבר", "f": "אישה"}
 SEX_OFFSET = {"m": 5, "f": -161}  # Mifflin-St Jeor
 GOALS = {"lose": "ירידה במשקל", "keep": "שמירה על כושר", "gain": "עלייה במסת שריר"}
 GOAL_FACTOR = {"lose": 0.80, "keep": 1.0, "gain": 1.10}
-ACTIVITY = {"sit": "בעיקר יושב", "mixed": "חצי-חצי", "active": "על הרגליים או עבודה פיזית"}
+ACTIVITY = {"sit": "בעיקר בישיבה", "mixed": "חצי-חצי", "active": "על הרגליים או עבודה פיזית"}
 ACTIVITY_FACTOR = {"sit": 1.4, "mixed": 1.55, "active": 1.75}  # the day without the gym
 GYM_KCAL_PER_KG = 5.0  # about 5 METs for 75 minutes, net of rest: (5 - 1) x kg x 1.25 h
 PROTEIN_PER_KG = 2.2
 FAT_SHARE, FAT_MIN_PER_KG = 0.25, 0.9
+AVOID_WHY = "מהשאלון"
 KEEP_GAP = 0.05  # closer than this to the live targets: the targets stay
 FLOOR_KCAL = {"m": 1500, "f": 1200}
 
-NUMBERS = {"age": ("body", 14, 99, "גיל בין 14 ל-99"), "weight": ("body", 35, 250, "משקל בין 35 ל-250 ק״ג"),
+NUMBERS = {"age": ("body", 18, 99, "הבוט מיועד לגיל 18 ומעלה"), "weight": ("body", 35, 250, "משקל בין 35 ל-250 ק״ג"),
            "height": ("body", 120, 230, "גובה בין 120 ל-230 ס״מ"), "gym": ("gym", 0, 7, "בין 0 ל-7 פעמים בשבוע")}
-CHOICES = {"sex": SEX, "goal": GOALS, "activity": ACTIVITY}
+WHEN = {"morning": "09:00", "noon": "13:00", "evening": "18:30"}
+CHOICES = {"sex": SEX, "goal": GOALS, "activity": ACTIVITY, "when": WHEN}
 TEXTS = ("job", "avoid", "pantry")
-REQUIRED = (("age", "body"), ("weight", "body"), ("height", "body"), ("sex", "sex"), ("goal", "goal"),
+REQUIRED = (("sex", "sex"), ("age", "body"), ("weight", "body"), ("height", "body"), ("goal", "goal"),
             ("activity", "activity"), ("gym", "gym"))
 
 
@@ -54,6 +57,11 @@ class Invalid(ValueError):
 
 # ---------- the estimate ----------
 
+def thin(a: dict, kg: Optional[float] = None) -> bool:
+    """Under BMI 18.5: the bot offers no deficit."""
+    return (kg or a["weight"]) / (a["height"] / 100) ** 2 < 18.5
+
+
 def estimate(a: dict) -> dict:
     """Daily burn and targets from the answers. An estimate (the BMR formula alone is off by about 10%);
     after 4 weeks the weight trend beats it."""
@@ -61,15 +69,17 @@ def estimate(a: dict) -> dict:
     bmr = 10 * kg + 6.25 * cm - 5 * age + SEX_OFFSET[a["sex"]]
     rest = bmr * ACTIVITY_FACTOR[a["activity"]]
     train = rest + GYM_KCAL_PER_KG * kg
-    factor = GOAL_FACTOR[a["goal"]]
+    factor = GOAL_FACTOR["keep" if thin(a) and a["goal"] == "lose" else a["goal"]]
+    lean = 25 * (cm / 100) ** 2  # protein and fat follow a body at BMI 25 plus a quarter of what is above it
+    ref = min(kg, lean + 0.25 * (kg - lean)) if kg > lean else kg
 
     def target(burn: float) -> dict:
         k = burn * factor
         if a["goal"] == "lose":
             k = max(k, bmr * 1.1, FLOOR_KCAL[a["sex"]])
         k = round(k / 10) * 10
-        p = round(PROTEIN_PER_KG * kg)
-        f = round(max(FAT_MIN_PER_KG * kg, FAT_SHARE * k / 9))
+        p = round(PROTEIN_PER_KG * ref)
+        f = round(max(FAT_MIN_PER_KG * ref, FAT_SHARE * k / 9))
         return {"k": k, "p": p, "f": f, "c": max(0, round((k - p * 4 - f * 9) / 4))}
     return {"bmr": round(bmr), "burn": {"rest": round(rest), "train": round(train)},
             "targets": {"train": target(train), "rest": target(rest)}}
@@ -78,6 +88,51 @@ def estimate(a: dict) -> dict:
 def target_gap(targets: dict) -> float:
     """The largest difference from the live calorie targets, as a share of them."""
     return max(abs(targets[t]["k"] - domain.TARGETS[t]["k"]) / domain.TARGETS[t]["k"] for t in ("train", "rest"))
+
+
+def calorie_floor(store: Store) -> float:
+    """The weekly review never takes a target under this."""
+    a = answers(store)
+    if not a:
+        return max(FLOOR_KCAL.values())
+    if thin(a, movement.latest_weight(store.days())):
+        return float("inf")  # no cut at all at this weight
+    return max(FLOOR_KCAL[a["sex"]], 1.1 * estimate(a)["bmr"])
+
+
+# The program days (domain.CYCLE) for each number of workouts, Sunday first. Until they change it in the chat.
+WEEKS = {0: (4, 4, 4, 4, 4, 4, 4), 1: (4, 4, 5, 4, 4, 4, 4), 2: (5, 4, 4, 6, 4, 4, 4), 3: (1, 4, 2, 4, 3, 4, 4),
+         4: (5, 6, 4, 5, 6, 4, 4), 5: (1, 2, 3, 4, 5, 6, 7), 6: (1, 2, 3, 1, 2, 3, 7), 7: (1, 2, 3, 1, 2, 3, 7)}
+
+
+def set_week(store: Store, gym: int, when: Optional[str] = None) -> str:
+    """The week that fits the number of workouts they gave. Returns the line that says it."""
+    doc = domain.norm_program(store.data("config/program"))
+    doc["week"] = dict(zip(domain.WEEK_KEYS, WEEKS[gym]))
+    doc["trainAt"] = WHEN[when or "morning"]
+    store.set("config/program", doc)
+    menu.refit(store)
+    days = [f"{domain.DAYN[(i - 1) % 7]} {domain.CYCLE[cd]}" for i, cd in enumerate(WEEKS[gym]) if cd not in domain.REST_DAYS]
+    if not days:
+        return "בשבוע אין אימוני חדר כושר, לפי מה שאמרת."
+    return f"ימי האימון: {', '.join(days)}, בשעה {doc['trainAt']}." + (" השארתי יום מנוחה אחד בשבוע." if gym == 7 else "")
+
+
+def save_avoid(store: Store, a: dict) -> list[str]:
+    """What the free text about food rules out goes into config/avoid, next to what they asked for in the chat."""
+    words = menu.avoid_words(a.get("avoid"))
+    kept = [x for x in (store.data("config/avoid") or {}).get("items") or [] if x.get("why") != AVOID_WHY]
+    store.set("config/avoid", {"items": kept + [{"word": w, "until": "", "why": AVOID_WHY} for w in words]})
+    return words
+
+
+def menu_is_ours(store: Store) -> bool:
+    """Still the bot's own example, whatever was taken out of it."""
+    return json.dumps(store.data("config/schedule"), sort_keys=True) == store.get_meta("menu_fit")
+
+
+def planned_workouts() -> int:
+    return sum(1 for v in domain.WEEKDAY_DAY.values() if v not in domain.REST_DAYS)
 
 
 # ---------- the document ----------
@@ -184,6 +239,7 @@ def review(store: Store) -> dict:
     store.program()
     a = _complete(_draft(_doc(store)))
     est = estimate(a)
+    est["thin"] = thin(a)
     gap = target_gap(est["targets"])
     propose, first = gap >= KEEP_GAP, _starter_targets(store)
     if propose or first:
@@ -231,16 +287,34 @@ def finish(store: Store, apply_targets: bool, chat_id: int) -> str:
     est = estimate(a)
     propose = target_gap(est["targets"]) >= KEEP_GAP
     lines = ["שמרתי את השאלון. מעכשיו אני עובד מהבסיס הזה."]
+    was, first = store.data("config/schedule"), _starter_targets(store)
+    words = save_avoid(store, a)
     if apply_targets and (propose or _starter_targets(store)):
         ToolRunner(store, None).onboarding_targets(est["targets"], confirm=True)
         lines.append(f"היעדים עודכנו. אימון: {_macro(est['targets']['train'])}. מנוחה: {_macro(est['targets']['rest'])}.")
     elif propose:
         lines.append("היעדים לא השתנו.")
-    planned = sum(1 for v in domain.WEEKDAY_DAY.values() if v not in domain.REST_DAYS)
-    if a["gym"] != planned:
-        lines.append(f"בתוכנית יש {planned} אימונים בשבוע ואתה אמרת {a['gym']}. אם לשנות את השבוע, תכתוב לי ונעבור על זה.")
+    if store.data("config/schedule") != was:
+        lines.append("התאמתי גם את הכמויות בתפריט ליעדים האלה.")
+    if a.get("avoid") and menu_is_ours(store):
+        lines.append("לגבי האוכל שכתבת: " + ("הוצאתי מהתפריט את מה שזיהיתי. " if words else "") +
+                     "כדאי ללחוץ על הכפתור למטה ולבנות תפריט שמתאים לך. עד אז, לבדוק כל ארוחה מול מה שמותר לך, במיוחד אם יש אלרגיה.")
+    if thin(a):
+        lines.append("לפי הגובה והמשקל זה תת-משקל, ולכן אני לא מציע גירעון. כדאי לדבר עם רופא או דיאטן לפני שמשנים משהו.")
+    planned = planned_workouts()
+    if apply_targets and first:
+        lines.append(set_week(store, a["gym"], a.get("when")) + " אפשר לשנות הכול, פשוט לכתוב לי.")
+    elif a.get("when") and domain.minutes(WHEN[a["when"]]) != domain.train_at():  # they came back and changed the hour
+        doc = domain.norm_program(store.data("config/program"))
+        doc["trainAt"] = WHEN[a["when"]]
+        store.set("config/program", doc)
+        menu.refit(store)
+        lines.append(f"שעת האימון עברה ל-{doc['trainAt']}.")
+    if not (apply_targets and first) and a["gym"] != planned:
+        lines.append(f"בתוכנית יש {planned} אימונים בשבוע ובשאלון אמרת {a['gym']}. אפשר לסדר את השבוע בכפתור למטה.")
     a = {**a, "date": domain.today().isoformat()}
     store.set(DOC, {"status": "done", "draft": {}, "answers": a, "estimate": est})
+    store.program()  # their sex and goal count from this message on
     notes = [n for n in store.profile_notes() if n.get("source") != "onboarding"]
     notes += [{"text": t, "date": a["date"], "source": "onboarding"} for t in _facts(a)]
     store.set_profile_notes(notes)

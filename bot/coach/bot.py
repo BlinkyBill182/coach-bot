@@ -8,7 +8,9 @@ import json
 import datetime as dt
 import logging
 import os
+import re
 import time
+from typing import Optional
 
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Update,
                       WebAppInfo)
@@ -17,11 +19,11 @@ from telegram.error import InvalidToken
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
                           TypeHandler, filters)
 
-from . import alarms, domain, eta, gcal, logs, movement, onboarding, planner, reminders, stt, web
+from . import alarms, domain, eta, gcal, logs, menu, movement, onboarding, planner, reminders, stt, video, web
 from .agent import BILLING_REPLY, Coach
 from .gcal import Calendar
 from .store import Store
-from .tools import ToolRunner, week_summary
+from .tools import ToolRunner, week_summary, weekly_skip
 
 log = logging.getLogger("coach")
 
@@ -50,21 +52,52 @@ def is_owner(update: Update) -> bool:
 
 
 def app_button() -> list[InlineKeyboardButton]:
-    return [InlineKeyboardButton("📊 פתח מעקב", web_app=WebAppInfo(url=WEB_URL))] if WEB_URL else []
+    return [InlineKeyboardButton("📊 לפתוח את המעקב", web_app=WebAppInfo(url=WEB_URL))] if WEB_URL else []
 
 
 def keyboard(buttons: list[tuple[str, str]], with_app: bool = False) -> InlineKeyboardMarkup | None:
-    rows = [[InlineKeyboardButton(label, callback_data=data) for label, data in buttons]] if buttons else []
+    rows = [[InlineKeyboardButton(domain.say(label), callback_data=data) for label, data in buttons]] if buttons else []
     if with_app and WEB_URL:
         rows.append(app_button())
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+def keyboard_rows(rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
+    """One button a row, for longer labels."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton(domain.say(label), callback_data=data)] for label, data in rows])
+
+
+def build_offers() -> list[tuple[str, str]]:
+    """After the questionnaire: the example plan becomes theirs, each with one tap. Claude previews, they approve."""
+    gym = onboarding.answers(store).get("gym")
+    out = [("🍽️ תפריט מדברים שאני [[אוהב|אוהבת]]", "build:menu")]
+    out.append(("🏋️ ימים ותרגילים אחרים" if gym else "🚶 תוכנית בלי חדר כושר", "build:week"))
+    return out
+
+
+def build_ask(what: str) -> str:
+    """What the tap says to Claude, in the user's words."""
+    gym = onboarding.answers(store).get("gym") or 0
+    if what == "menu":
+        return domain.say("תבנה לי תפריט קבוע, אחד ליום אימון ואחד ליום מנוחה, מדברים שאני [[אוכל|אוכלת]] ושיש לי בבית לפי השאלון, "
+                          "ושמגיע ליעדים שלי. אם חסר לך משהו חשוב, תשאל אותי שאלה אחת לפני.")
+    return domain.say(f"אני [[מתאמן|מתאמנת]] {gym} פעמים בשבוע. אני רוצה לשנות את הימים או את התרגילים. תציג לי בקצרה את השבוע הנוכחי ותשאל מה לשנות." if gym else
+                      "אני לא [[מתאמן|מתאמנת]] בחדר כושר. תסדר לי שבוע בלי אימוני חדר כושר, עם משהו שאפשר לעשות בבית או הליכות.")
+
+
 async def send(ctx: ContextTypes.DEFAULT_TYPE, text: str, buttons=None, with_app=False) -> None:
+    text = domain.say(text)
     for i in range(0, len(text), 4000):
         last = i + 4000 >= len(text)
         await ctx.bot.send_message(OWNER_ID, text[i:i + 4000],
                                    reply_markup=keyboard(buttons or [], with_app) if last else None)
+
+
+async def notify(ctx: ContextTypes.DEFAULT_TYPE, text: str, buttons=None, with_app=False) -> None:
+    """A message the bot sends on its own (reminders, the traffic check, 21:30). Kept in the chat history once
+    sent, so when the user asks about it Claude sees what it said."""
+    await send(ctx, text, buttons, with_app)
+    store.add_chat(OWNER_ID, "assistant", text)
 
 
 # ---------- commands and messages ----------
@@ -80,7 +113,7 @@ async def log_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("handler error", exc_info=ctx.error)
     if isinstance(update, Update) and is_owner(update) and update.effective_chat:
-        await ctx.bot.send_message(update.effective_chat.id, "משהו נכשל אצלי. נסה שוב, ואם זה חוזר תגיד ל-Claude.")
+        await ctx.bot.send_message(update.effective_chat.id, "משהו נכשל אצלי. כדאי לנסות שוב בעוד דקה.")
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
@@ -90,7 +123,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await send_onboarding(update)
         return
     await update.message.reply_text(
-        "אני המאמן שלך. כתוב לי מה אכלת, כמה שקלת ומה הרמת, או שלח תמונה של הצלחת.\n"
+        "אני המאמן שלך. אפשר לכתוב לי מה אכלת, כמה שקלת ומה הרמת, או לשלוח תמונה של הצלחת.\n"
         "/today מצב היום · /plan התוכנית למחר · /app המעקב",
         reply_markup=InlineKeyboardMarkup([app_button()]) if WEB_URL else None)
 
@@ -105,8 +138,8 @@ async def offer_onboarding(say) -> None:
         await say("השאלון הוא דף בתוך טלגרם, וצריך להגדיר WEB_URL כדי לפתוח אותו.")
         return
     url = WEB_URL.rstrip("/") + "/onboarding"
-    await say("שאלון הפתיחה: 9 שאלות קצרות, שמהן אני בונה את הבסיס שלי עליך.",
-              reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 פתח את השאלון", web_app=WebAppInfo(url=url))]]))
+    await say("שאלון הפתיחה: כמה שאלות קצרות, שמהן אני בונה את הבסיס שלי עליך.",
+              reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 לפתוח את השאלון", web_app=WebAppInfo(url=url))]]))
 
 
 async def cmd_onboarding(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -146,11 +179,70 @@ async def cmd_app(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("המעקב:", reply_markup=InlineKeyboardMarkup([app_button()]))
 
 
+def with_quote(msg, text: str) -> str:
+    """The user's message with the one they replied to: reminders aren't in the chat history, so "מה הכוונה" needs it."""
+    q = getattr(msg, "reply_to_message", None)
+    quoted = (q.text or q.caption or "") if q else ""
+    return f"[בתגובה להודעה: «{quoted[:600]}»]\n{text}" if quoted else text
+
+
+async def watched(update: Update, ctx: ContextTypes.DEFAULT_TYPE, question: str,
+                  link: Optional[str] = None, data: Optional[bytes] = None, suffix: str = ".mp4") -> tuple[str, str]:
+    """Watch a video (a link or the file): (the block Claude reads now, the shorter copy kept in the chat)."""
+    status = await update.message.reply_text("🎬 צופה בסרטון…")
+    try:
+        r = await (video.watch_link(link) if link else video.watch_file(data, suffix))
+        seen = None
+        if r.get("ok") and r.get("frames"):
+            await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
+            about = video.block({**r, "frames": []}, None).replace(video.END, "").strip()
+            seen = await coach.describe_video(r["frames"], f"{about}\nהמשתמש כתב: {question or '(כלום)'}")
+    except Exception:
+        log.exception("watching a video failed")
+        r, seen = {"ok": False, "site": video.site(link or "") or "", "reason": "תקלה אצלי בעיבוד"}, None
+    finally:
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    return video.block(r, seen), video.block(r, seen, short=True)
+
+
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
         return
     await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
-    reply = await coach.respond(OWNER_ID, update.message.text, update.message.text)
+    text = with_quote(update.message, update.message.text)
+    link = video.find_link(update.message.text) if video.enabled() else None
+    if link:
+        full, short = await watched(update, ctx, update.message.text, link=link)
+        await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
+        reply = await coach.respond(OWNER_ID, f"{text}\n\n{full}", f"{text}\n\n{short}")
+    else:
+        reply = await coach.respond(OWNER_ID, text, text)
+    await send(ctx, reply)
+
+
+async def on_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """A video file or a round video note: the same watch as a link, without the download."""
+    if not is_owner(update):
+        return
+    if not video.enabled():
+        await update.message.reply_text("צפייה בסרטונים היא תוספת, והיא כבויה כרגע.")
+        return
+    media = update.message.video or update.message.video_note or update.message.document
+    if (media.file_size or 0) > 20 * 1024 * 1024:  # the most a bot may download from Telegram
+        await update.message.reply_text("הסרטון גדול מ-20MB, וטלגרם לא נותן לבוט להוריד אותו. אפשר לשלוח לינק או קטע קצר יותר.")
+        return
+    await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
+    f = await media.get_file()
+    data = bytes(await f.download_as_bytearray())
+    caption = update.message.caption or ""
+    suffix = os.path.splitext(getattr(media, "file_name", None) or "")[1] or ".mp4"
+    full, short = await watched(update, ctx, caption, data=data, suffix=suffix)
+    asked = with_quote(update.message, caption or "שלחתי סרטון.")
+    await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
+    reply = await coach.respond(OWNER_ID, f"{asked}\n\n{full}", f"[סרטון] {asked}\n\n{short}")
     await send(ctx, reply)
 
 
@@ -161,7 +253,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     photo = update.message.photo[-1]
     f = await photo.get_file()
     data = bytes(await f.download_as_bytearray())
-    caption = update.message.caption or "מה יש בצלחת? תעריך ותרשום."
+    caption = with_quote(update.message, update.message.caption or "מה יש בצלחת? תעריך ותרשום.")
     content = [
         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(data).decode()}},
         {"type": "text", "text": caption},
@@ -174,7 +266,7 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
         return
     if not stt.enabled():
-        await update.message.reply_text("הודעות קוליות עוד לא מחוברות. כתוב לי בטקסט בינתיים.")
+        await update.message.reply_text("הודעות קוליות עוד לא מחוברות. בינתיים אפשר לכתוב לי.")
         return
     await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
     media = update.message.voice or update.message.audio
@@ -184,12 +276,13 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         text = await stt.transcribe(data, mime=media.mime_type or "audio/ogg")
     except Exception as e:  # network or API error
         log.error("transcription failed: %s", e)
-        await update.message.reply_text("לא הצלחתי לתמלל את ההקלטה. נסה שוב או כתוב בטקסט.")
+        await update.message.reply_text("לא הצלחתי לתמלל את ההקלטה. אפשר לנסות שוב, או לכתוב.")
         return
     if not text:
-        await update.message.reply_text("לא שמעתי כלום בהקלטה. נסה שוב.")
+        await update.message.reply_text("לא שמעתי כלום בהקלטה. אפשר לנסות שוב.")
         return
-    reply = await coach.respond(OWNER_ID, text, f"[קולית] {text}")
+    asked = with_quote(update.message, text)
+    reply = await coach.respond(OWNER_ID, asked, f"[קולית] {asked}")
     await send(ctx, f"🎤 שמעתי: {text}\n\n{reply}")
 
 
@@ -212,9 +305,9 @@ async def on_location(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not eta.enabled():
         text = "זמני נסיעה מ-Waze עוד לא מחוברים, אז המיקום לא נשמר."
     elif not saved:
-        text = "לא הצלחתי לשמור את המיקום. נסה שוב בעוד רגע."
+        text = "לא הצלחתי לשמור את המיקום. אפשר לנסות שוב בעוד רגע."
     elif loc.live_period:
-        text = ("📍 מיקום חי מחובר. זמני הנסיעה יחושבו ממקום שאתה נמצא בו.\n"
+        text = ("📍 מיקום חי מחובר. זמני הנסיעה יחושבו מהמקום שלך.\n"
                 "כדי שאדע אם זזת היום, השיתוף צריך להתחיל עד 11:00 ולהימשך עד 17:00.")
     else:
         text = "📍 קיבלתי את המיקום."
@@ -236,6 +329,7 @@ def log_planned_meal(ds: str, i: int) -> dict | None:
     day["items"].append(item)
     if "קריאטין" in (x.get("d") or ""):
         day["cr"][0] = True
+    day["water"] = (day.get("water") or 0) + domain.meal_water(x)  # water mixed into a shake counts
     store.save_day(day)
     ToolRunner(store, cal).rebalance(ds)
     return domain.remaining(store.day(ds))
@@ -248,14 +342,14 @@ def set_at_home_text(ds: str) -> str:
     d = store.day(ds)
     d["atHome"] = True
     plan = d.get("plan") or [dict(x) for x in domain.day_plan(store.schedule(), d)]
-    domain.reconcile_away(plan, [], 0, store.schedule()[d["type"]])
+    domain.reconcile_away(plan, [], 0, domain.meal_template(store.schedule(), d["type"], ds), ds)
     d["plan"] = plan
     store.save_day(d)
     ToolRunner(store, cal).rebalance(ds)
     now_min = domain.now().hour * 60 + domain.now().minute
     plan = domain.day_plan(store.schedule(), store.day(ds))
     left = [f"{x['t']} {x['n']}: {x['d']}" for x in plan if x["kind"] == "meal" and "p" in x and (domain.minutes(x["t"]) or 0) > now_min]
-    return "\n".join(["הבנתי, אתה בבית היום. התוכנית חזרה לגרסה של הבית:", *left]) if left else "הבנתי, אתה בבית היום."
+    return "\n".join(["הבנתי, היום בבית. התוכנית חזרה לגרסה של הבית:", *left]) if left else "הבנתי, היום בבית."
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -277,6 +371,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             return
         await q.answer("נרשם ✓")
         await q.edit_message_text(f"{q.message.text}\n\n✓ נרשם. נשאר היום {max(0, rem['k']):,.0f} קק״ל, {max(0, rem['p']):.0f} ג׳ חלבון.")
+    elif kind == "build" and len(parts) == 2:
+        await q.answer("רגע…")
+        ask = build_ask(parts[1])
+        await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
+        await send(ctx, await coach.respond(OWNER_ID, ask, ask))
     elif kind == "still" and len(parts) == 3:
         await q.answer()
         await q.edit_message_reply_markup(None)
@@ -293,7 +392,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await send(ctx, text)
     elif kind == "home" and len(parts) == 2:
         await q.answer("עדכנתי")
-        await send(ctx, set_at_home_text(parts[1]))
+        store.add_chat(OWNER_ID, "user", "[כפתור: אני בבית]")
+        await notify(ctx, set_at_home_text(parts[1]))
+    elif kind == "water" and len(parts) == 3:
+        ds, ml = parts[1], int(parts[2])
+        day = store.day(ds)
+        day["water"] = max(0, (day.get("water") or 0) + ml)
+        store.save_day(day)
+        got = day["water"]
+        await q.answer(f"נרשם ✓ עכשיו {got:,} מ״ל" if ml > 0 else f"הורדתי {-ml} ✓ עכשיו {got:,} מ״ל")
+        done = f"✓ נרשמו {ml} מ״ל." if ml > 0 else f"↩️ הורדתי {-ml} מ״ל."
+        await q.edit_message_text(f"{done}\n{reminders.water_text(day)}", reply_markup=keyboard(reminders.water_buttons(ds)))
     elif kind == "cr" and len(parts) == 3:
         ds = parts[1]
         day = store.day(ds)
@@ -317,8 +426,47 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await runner.run("set_workout_done", {"date": ds, "done": True})
         day = store.day(ds)
         n = sum(len(domain.done_sets(e)) for e in day["workout"]["exercises"])
+        if not n:  # the first time with these exercises: there are no earlier weights to fill in
+            await q.answer()
+            await q.edit_message_reply_markup(None)
+            await notify(ctx, "באימון הראשון אין לי עדיין משקלים קודמים. [[תכתוב|תכתבי]] לי מה הרמת, למשל: לחיצת חזה, 30 ק״ג, 10 חזרות, 3 סטים. בפעם הבאה אמלא לבד.")
+            return
         await q.answer("נרשם ✓")
-        await q.edit_message_text(f"{q.message.text}\n\n✓ רשמתי את האימון לפי התוכנית ({n} סטים). אם משהו היה שונה, תכתוב לי.")
+        await q.edit_message_text(domain.say(f"{q.message.text}\n\n✓ רשמתי את האימון לפי התוכנית ({n} סטים). אם משהו היה שונה, [[תכתוב|תכתבי]] לי."))
+    elif kind == "late" and len(parts) == 2:
+        await q.answer()
+        await q.edit_message_reply_markup(None)
+        store.add_chat(OWNER_ID, "user", "[כפתור: לסדר מחדש את שאר היום]")
+        if parts[1] != domain.today().isoformat():
+            await notify(ctx, "זה כבר לא היום. אם היום התחיל מאוחר, [[תכתוב|תכתבי]] לי ואסדר אותו.")
+            return
+        plan = domain.day_plan(store.schedule(), store.day(parts[1]))
+        if any(x.get("late") for x in plan):
+            await notify(ctx, "כבר סידרתי את היום מחדש. /today מראה את מה שנשאר.")
+            return
+        await notify(ctx, reminders.late_text(ToolRunner(store, cal).late_day(parts[1])), with_app=True)
+    elif kind == "sleep" and len(parts) == 3:
+        ds, h = parts[1], int(parts[2])
+        d = store.day(ds)
+        d["sleep"] = h
+        store.save_day(d)
+        await q.answer(f"נרשם: {'4 או פחות' if h <= 4 else h} שעות ✓")
+        await q.edit_message_reply_markup(None)
+        now = domain.now()
+        day = store.day(ds)
+        text, buttons = reminders.sleep_reply(day, domain.day_plan(store.schedule(), day), now.hour * 60 + now.minute,
+                                              ds == now.date().isoformat())
+        if text:
+            store.add_chat(OWNER_ID, "user", f"[כפתור: ישנתי {h} שעות]")
+            await notify(ctx, text, buttons)
+    elif kind == "lateno" and len(parts) == 2:
+        await q.answer("סבבה")
+        await q.edit_message_reply_markup(None)
+    elif kind == "wk" and len(parts) == 3:
+        await q.answer()
+        await q.edit_message_reply_markup(None)
+        store.add_chat(OWNER_ID, "user", f"[כפתור בסיכום השבועי: {'כן' if parts[1] == 'yes' else 'לא עכשיו'}]")
+        await notify(ctx, weekly_answer(parts[1] == "yes", parts[2]))
     else:
         await q.answer()
 
@@ -336,7 +484,7 @@ async def still_choice(choice: str, ds: str) -> str:
         body = json.loads(out)
         if err or not body.get("applied"):
             log.warning("still_day not applied: %s", out)
-            return "לא שיניתי כלום: ההצעה כבר לא בתוקף. כתוב לי אם עדיין רלוונטי."
+            return "לא שיניתי כלום: ההצעה כבר לא בתוקף. [[תכתוב|תכתבי]] לי אם זה עדיין רלוונטי."
         meal = f" ב{body['meal']}" if body.get("meal") else ""
         return (f"עדכנתי ליום אחד: {body['carbs']} ג׳ פחמימות פחות{meal}. היעד היום {body['after']:,.0f} קק״ל, "
                 "החלבון והשומן לא זזו. מחר חוזרים ליעד הרגיל.")
@@ -344,9 +492,9 @@ async def still_choice(choice: str, ds: str) -> str:
 
 
 async def no_workout(ds: str) -> str:
-    """He said there was no workout: the same two steps as when they say it in the chat."""
+    """They said there was no workout: the same two steps as when they say it in the chat."""
     runner = ToolRunner(store, cal)
-    await runner.run("skip_workout", {"date": ds, "reason": "לפי המיקום החי לא יצא, והוא אישר שלא התאמן"})
+    await runner.run("skip_workout", {"date": ds, "reason": "לא היה אימון (כפתור)"})
     try:
         _, err = await runner.run("set_day_program", {"date": ds, "type": "rest"})
     except Exception:  # the calendar failed; the log is already right
@@ -371,8 +519,7 @@ async def movement_check(ctx: ContextTypes.DEFAULT_TYPE, ds: str) -> None:
         log.warning("still_day preview failed: %s", out)
         return
     text = movement.proposal_text(s, body["preview"], week_summary(store).get("change"), onboarding.answers(store).get("goal"))
-    store.add_chat(OWNER_ID, "assistant", text)  # so a typed answer has something to answer
-    await send(ctx, text, [("🚶 הליכה", f"still:walk:{ds}"), ("🍚 פחות פחמימות", f"still:cut:{ds}"), ("בלי שינוי", f"still:no:{ds}")])
+    await notify(ctx, text, [("🚶 הליכה", f"still:walk:{ds}"), ("🍚 פחות פחמימות", f"still:cut:{ds}"), ("בלי שינוי", f"still:no:{ds}")])
 
 
 # ---------- scheduled jobs ----------
@@ -386,7 +533,7 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
     movement.roll_over(store, now.date())  # yesterday's coordinates go at midnight
     for a in alarms.take_due(store, now):  # reminders the user asked for; each is marked before it is sent
         try:
-            await send(ctx, f"⏰ {a['text']}")
+            await notify(ctx, f"⏰ {a['text']}")
             log.info("reminder %s sent (due %s)", a["id"], a["time"])
         except Exception:
             log.exception("reminder %s failed to send", a["id"])
@@ -409,8 +556,10 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                                or any(not store.was_sent(r.key) for r in reminders.due(planned, now_min))):
             fresh = await planner.refresh_today(store, cal, now.date(), now_min)
             if fresh.get("gym_moved"):
-                await send(ctx, f"ראיתי ביומן שהאימון זז ל-{fresh['gym_moved']}. עדכנתי את התוכנית של היום.")
-            if fresh.get("gym_moved") or fresh.get("changes"):
+                await notify(ctx, f"ראיתי ביומן שהאימון זז ל-{fresh['gym_moved']}. עדכנתי את התוכנית של היום.")
+            if fresh.get("clash"):
+                await notify(ctx, reminders.clash_text(fresh["clash"]))
+            if fresh.get("gym_moved") or fresh.get("changes") or (fresh.get("clash") or {}).get("moved_to"):
                 ToolRunner(store, cal).rebalance(ds)
                 log.info("plan refreshed from the calendar: %s", fresh.get("changes") or fresh.get("gym_moved"))
                 day = store.day(ds)
@@ -427,13 +576,24 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 i = int(r.key.rsplit(":", 1)[1])
                 if i < len(plan) and not domain.meal_still_needed(day, plan[i]):
                     continue  # the day is already (almost) on target
+                if i < len(plan) and plan[i]["n"] in domain.logged_plan_names(day):
+                    continue  # already logged
             if store.mark_sent(r.key):
-                await send(ctx, r.text, r.buttons)
+                await notify(ctx, r.text, r.buttons)
+        for at in reminders.WATER_CHECKS:  # a nudge only when the day trails an even pace by half a litre
+            if AUTO_REMINDERS and at <= now_min < at + 30 and not store.was_sent(f"{ds}:water:{at}"):
+                wake = next((domain.minutes(x["t"]) for x in plan if x["kind"] == "wake"), 8 * 60) or 8 * 60
+                if domain.water_behind(day, now_min, wake) >= reminders.WATER_BEHIND and store.mark_sent(f"{ds}:water:{at}"):
+                    await notify(ctx, reminders.water_text(day), reminders.water_buttons(ds))
         if reminders.CHECK_AT <= now_min < reminders.CHECK_AT + 30 and store.mark_sent(f"{ds}:check16"):
             gap = domain.behind(day, plan, now_min)
             if gap["logged"] == 0 or gap["k"] > reminders.BEHIND_K or gap["p"] > reminders.BEHIND_P:
                 changes = ToolRunner(store, cal).rebalance(ds)
-                await send(ctx, reminders.afternoon_text(gap, changes, domain.remaining(store.day(ds))), with_app=True)
+                now_day = store.day(ds)
+                now_plan = domain.day_plan(store.schedule(), now_day)
+                late = domain.missed_meals(now_day, now_plan, now_min) >= 2 and not any(x.get("late") for x in now_plan)
+                await notify(ctx, reminders.afternoon_text(gap, changes, domain.remaining(now_day), late),
+                             reminders.late_buttons(ds) if late else None, with_app=True)
     if (AUTO_REMINDERS and day["type"] == "rest" and not day["closed"]
             and movement.CHECK_AT <= now_min < movement.CHECK_AT + 30 and store.mark_sent(f"{ds}:move")):
         await movement_check(ctx, ds)
@@ -441,6 +601,7 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await traffic_check(ctx, now)
     if 3 * 60 + 30 <= now_min < 4 * 60 and store.mark_sent(f"{ds}:backup"):
         await asyncio.to_thread(daily_backup, now.date())
+        store.prune_toollog()
     if now.minute % 5 == 0:
         await sync_tasks(ctx, now)
         await retry_pending(ctx)
@@ -449,7 +610,7 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE) -> None:
             and dt.datetime.fromtimestamp(coach.last_call, domain.TZ).date() == now.date():
         await coach.keep_warm(OWNER_ID)
     for s in store.due_snoozes(time.time()):
-        await send(ctx, s["text"], [tuple(b) for b in s.get("buttons") or []])
+        await notify(ctx, s["text"], [tuple(b) for b in s.get("buttons") or []])
     if reminders.EVENING <= now_min < reminders.EVENING + 60 and store.mark_sent(f"{ds}:evening"):
         await evening(ctx, now)
     await trial_notice(ctx, now)
@@ -476,7 +637,7 @@ async def traffic_check(ctx: ContextTypes.DEFAULT_TYPE, now: dt.datetime) -> Non
         return
     for old, new in moved:
         head = "🚗 עומסים" if new < old else "🚗 הכביש פנוי יותר"
-        await send(ctx, f"{head}: לצאת ב-{new} במקום {old}")
+        await notify(ctx, f"{head}: לצאת ב-{new} במקום {old}")
 
 
 KEEP_WARM_S = 55 * 60  # under the 1-hour cache lifetime
@@ -535,7 +696,7 @@ async def sync_tasks(ctx: ContextTypes.DEFAULT_TYPE, now: dt.datetime) -> None:
             plan = domain.day_plan(store.schedule(), day)
             cd = day["cycleDay"] or domain.planned_cycle(d)
             lines = domain.workout_lines(store.days(), items, plans, cd, d.isoformat()) if day["type"] == "train" else []
-            tasks = gcal.task_items(plan, lines, domain.PREP.get(d.weekday()))
+            tasks = gcal.task_items(plan, lines, domain.PREP.get(d.weekday()) if menu.is_example(store) else None)
             sig = hashlib.sha1(json.dumps(tasks, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             if store.get_meta(f"tasks:{d.isoformat()}") != sig:
                 n = await asyncio.to_thread(cal.sync_day_tasks, d.isoformat(), tasks)
@@ -548,18 +709,10 @@ async def sync_tasks(ctx: ContextTypes.DEFAULT_TYPE, now: dt.datetime) -> None:
 async def evening(ctx: ContextTypes.DEFAULT_TYPE, now: dt.datetime) -> None:
     ds = now.date().isoformat()
     day = store.day(ds)
-    logged_plan = False
     unreported = day["type"] == "train" and not day["workout"]["exercises"] and not day["closed"] and not day["workout"].get("skipped")
-    # Live location says they never left: don't log a workout from the plan, ask.
-    ask_gym = unreported and movement.status(movement.state(store), now.timestamp()) == "still"
-    if unreported and not ask_gym:
-        # the user's standing choice: log an unreported workout from the plan, they correct it.
-        runner = ToolRunner(store, cal)
-        await runner.run("load_workout_plan", {"date": ds, "with_reps": True})
-        await runner.run("add_note", {"date": ds, "target": "workout",
-                                      "text": "נרשם אוטומטית לפי התוכנית. לתקן מה שהיה שונה ולסמן שהאימון הושלם."})
-        day = store.day(ds)
-        logged_plan = bool(day["workout"]["exercises"])
+    # Nobody's workout is logged from the plan by itself: the bot asks, one tap answers.
+    ask_gym = unreported
+    stayed = ask_gym and movement.status(movement.state(store), now.timestamp()) == "still"
     tom = now.date() + dt.timedelta(days=1)
     try:
         result = await planner.plan_day(store, cal, tom)
@@ -569,22 +722,55 @@ async def evening(ctx: ContextTypes.DEFAULT_TYPE, now: dt.datetime) -> None:
     await sync_tasks(ctx, now)
     week = week_summary(store) if now.weekday() == 6 else None
     all_days = store.days()
-    extras = {"prs": domain.prs_on(all_days, ds), "streak": domain.streak_line(domain.streaks(all_days, now.date())),
+    extras = {"shopping": menu.shopping(store), "prs": domain.prs_on(all_days, ds), "streak": domain.streak_line(domain.streaks(all_days, now.date())),
               "progress": domain.progress_since_start(all_days) if week else []}
-    await send(ctx, reminders.evening_text(day, result, tom, logged_plan, week, extras), with_app=True)
+    await notify(ctx, reminders.evening_text(day, result, tom, False, week, extras), with_app=True)
+    if week:
+        await weekly(ctx, now.date())
     if ask_gym:
-        question = "לפי המיקום החי לא יצאת היום, אז לא רשמתי אימון מהתוכנית. היה אימון?"
-        store.add_chat(OWNER_ID, "assistant", question)
-        await send(ctx, question, [("✓ התאמנתי לפי התוכנית", f"asplan:{ds}"), ("לא התאמנתי", f"noworkout:{ds}")])
+        question = ("לפי המיקום החי לא יצאת היום. " if stayed else "") + "עוד לא נרשם אימון היום. היה אימון?"
+        await notify(ctx, question, [("✓ התאמנתי לפי התוכנית", f"asplan:{ds}"), ("לא התאמנתי", f"noworkout:{ds}")])
+
+
+# ---------- the weekly review (Sundays at 21:30) ----------
+
+async def weekly(ctx: ContextTypes.DEFAULT_TYPE, d: dt.date) -> None:
+    items, plans = store.library()
+    review = domain.weekly_review(store.days(), d, items, plans, weekly_skip(store, d), onboarding.calorie_floor(store))
+    store.set_meta(f"weekly:{d.isoformat()}", json.dumps({"proposal": review["proposal"], "answer": None}, ensure_ascii=False))
+    text, buttons = reminders.weekly_text(review)
+    await notify(ctx, text, buttons)
+
+
+def weekly_answer(yes: bool, ds: str) -> str:
+    """The tap on the weekly proposal. Each proposal is answered once, within three days."""
+    key = f"weekly:{ds}"
+    rec = json.loads(store.get_meta(key) or "{}")
+    p = rec.get("proposal")
+    if not p or rec.get("answer"):
+        return "כבר ענית על ההצעה הזאת."
+    if (domain.today() - domain.parse_date(ds)).days > 3:
+        return "ההצעה הזאת כבר ישנה. ביום ראשון יגיע סיכום חדש."
+    rec["answer"] = "yes" if yes else "no"
+    if not yes:
+        store.set_meta(key, json.dumps(rec, ensure_ascii=False))
+        return "בסדר, נשאר כמו שהוא. לא אציע את זה שוב בשבועיים הקרובים."
+    text = ToolRunner(store, cal).weekly_apply(p)
+    store.set_meta(key, json.dumps(rec, ensure_ascii=False))
+    return text
 
 
 async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([BotCommand("today", "מצב היום"), BotCommand("plan", "התוכנית למחר"),
-                                   BotCommand("app", "פתח את המעקב"), BotCommand("onboarding", "שאלון פתיחה")])
+                                   BotCommand("app", "המעקב"), BotCommand("onboarding", "שאלון פתיחה")])
     if WEB_URL and OWNER_ID:
         await app.bot.set_chat_menu_button(OWNER_ID, MenuButtonWebApp("מעקב", WebAppInfo(url=WEB_URL)))
     await web.start(store, TOKEN, OWNER_ID, describe=coach.describe_build,
-                    notify=lambda text: app.bot.send_message(OWNER_ID, text))
+                    notify=lambda text: app.bot.send_message(OWNER_ID, text, reply_markup=keyboard_rows(build_offers())))
+    if store.data("config/program"):  # installs from before the menu followed the targets and what they don't eat
+        if store.data("config/avoid") is None:
+            onboarding.save_avoid(store, onboarding.answers(store))
+        menu.refit(store)
     if INSTALLED and not store.was_sent("onboarding"):  # the setup page took their /start
         await offer_onboarding(lambda text, **kw: app.bot.send_message(OWNER_ID, text, **kw))
         store.mark_sent("onboarding")
@@ -612,6 +798,7 @@ def main() -> None:
                                    on_location))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(tick, interval=60, first=5)
     try:

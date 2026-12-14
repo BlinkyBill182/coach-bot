@@ -167,7 +167,7 @@ def test_still_day_needs_a_preview_and_a_later_yes(store, monkeypatch):
     out, err = run(first, "still_day", {"date": ds, "confirm": True})
     assert err and "preview" in out["error"]
     out, err = run(first, "still_day", {"date": ds, "confirm": False})
-    assert not err and out["needs_ben_yes"] and out["preview"]["kcal"] == 140 and out["preview"]["carbs"] == 35
+    assert not err and out["needs_their_yes"] and out["preview"]["kcal"] == 140 and out["preview"]["carbs"] == 35
     assert out["preview"]["after"] == 2460
     out, err = run(first, "still_day", {"date": ds, "confirm": True})
     assert err and "hasn't answered" in out["error"]
@@ -389,12 +389,12 @@ def test_evening_asks_instead_of_logging_when_he_never_left(bot, store, monkeypa
     assert [b[1] for b in buttons] == [f"asplan:{sunday.isoformat()}", f"noworkout:{sunday.isoformat()}"]
 
 
-def test_evening_still_logs_from_the_plan_without_location(bot, store, monkeypatch):
+def test_evening_asks_without_location_too_and_never_logs_by_itself(bot, store, monkeypatch):
     sunday = dt.date(2026, 11, 8)
     now = evening_at(bot, store, monkeypatch, sunday)
     asyncio.run(bot.evening(None, now))
-    assert store.day(sunday.isoformat())["workout"]["exercises"]
-    assert not any("לא יצאת" in t for t, _ in bot.sent)
+    assert store.day(sunday.isoformat())["workout"]["exercises"] == []
+    assert "היה אימון?" in bot.sent[-1][0] and "לא יצאת" not in bot.sent[-1][0]
 
 
 def test_no_workout_button_makes_it_a_rest_day(bot, store, monkeypatch):
@@ -578,6 +578,25 @@ def test_the_questions_reach_the_chat_history(bot, store, monkeypatch):
     store.add_chat(bot.OWNER_ID, "user", "שלום")
     asyncio.run(bot.movement_check(None, ds))
     assert "לא התרחקת" in store.recent_chat(bot.OWNER_ID)[-1]["content"]
+
+
+def test_automatic_messages_reach_the_chat_history_once_sent(bot, store, monkeypatch):
+    async def moved(*a):
+        return [("19:40", "19:30")]
+    monkeypatch.setattr(bot.planner, "traffic_check", moved)
+    store.add_chat(bot.OWNER_ID, "user", "שלום")
+    store.add_chat(bot.OWNER_ID, "assistant", "היי")
+    asyncio.run(bot.traffic_check(None, dt.datetime(2026, 12, 3, 18, 40, tzinfo=TZ)))
+    last = store.recent_chat(bot.OWNER_ID)[-1]
+    assert last == {"role": "assistant", "content": "🚗 עומסים: לצאת ב-19:30 במקום 19:40"}
+    assert bot.sent[-1][0] == last["content"]
+
+    async def fails(*a, **k):
+        raise RuntimeError("telegram down")
+    monkeypatch.setattr(bot, "send", fails)
+    with pytest.raises(RuntimeError):
+        asyncio.run(bot.notify(None, "לא נשלח"))
+    assert store.recent_chat(bot.OWNER_ID)[-1] == last  # it never arrived, so the bot doesn't remember saying it
 
 
 def test_no_workout_records_the_skip_and_survives_a_calendar_error(bot, store, monkeypatch):

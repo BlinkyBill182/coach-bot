@@ -80,9 +80,9 @@ Used once, to set a starting point; after about 4 weeks the weight trend beats i
 **Carbs:**
 - **Thomas, Erdman, Burke 2016:** 5-7 g/kg/day for moderate training (about 1 hour a day). About 5.3 g/kg on training days and 4.4 g/kg on rest days is reasonable for 60-90 min of lifting.
 - **Kerksick 2017:** carbs eaten around resistance training support glycogen and reduce muscle damage.
-- **Practical for a 09:00 session:**
-  - The banana at 08:30 is a good pre-workout snack.
-  - The half gainer after training brings carbs back fast.
+- **Practical:**
+  - A banana about 30 minutes before is a good pre-workout snack.
+  - Dates, fruit or rice after training bring carbs back fast.
   - The rest of the day's carbs can come in any order; the total matters most.
 
 **Fat:**
@@ -103,6 +103,7 @@ Used once, to set a starting point; after about 4 weeks the weight trend beats i
 - Avoid losing more than 2% of body weight to sweat during a session.
 - Weighing before and after a session shows the sweat loss.
 - Replace fluid and salt afterwards.
+- How much: EFSA (2010) sets adequate total water at 2.5 L a day for men and 2.0 L for women, 70-80% of it from drinks. The bot aims for about 2 L and 1.6 L of drinks, and half a liter more on training days. A kidney or heart condition: the amount comes from their doctor.
 - Practical: pale urine through the day is enough of a check. Creatine adds water inside the muscle; that is not dehydration.
 
 **Sodium:** WHO 2012 guideline: under 2 g of sodium a day (5 g of salt) for the general adult population.

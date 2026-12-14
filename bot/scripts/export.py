@@ -3,7 +3,7 @@
 Usage (inside the container): python scripts/export.py > export.tar.gz
 Writes a gzipped tar to stdout:
   docs/<collection>/<id>.json   every document (log/2026-10-27.json, config/exercises.json, ...)
-  chat.json, alarm.json, meta.json
+  chat.json, alarm.json, meta.json, toollog.json (the bot's tool calls, last 35 days, no location)
 Restore with scripts/restore.py <folder>.
 """
 from __future__ import annotations
@@ -33,6 +33,7 @@ def build(store: Store) -> bytes:
         add("chat.json", data["chat"])
         add("alarm.json", data["alarm"])
         add("meta.json", data["meta"])
+        add("toollog.json", data["toollog"])
     return buf.getvalue()
 
 

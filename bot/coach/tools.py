@@ -5,14 +5,17 @@ import asyncio
 import datetime as dt
 import hashlib
 import json
+import logging
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Optional
 
 from .personal import HOME_ADDRESS
-from . import alarms, domain, eta, movement, planner, wolt
+from . import alarms, domain, eta, menu, movement, planner, wolt
 from .gcal import Calendar
 from .store import Store
+
+log = logging.getLogger(__name__)
 
 DATE = {"type": "string", "description": "Local date, YYYY-MM-DD."}
 
@@ -33,9 +36,11 @@ TOOLS: list[dict] = [
     {"name": "remove_meal", "description": "Remove a logged food by its index from get_day.",
      "input_schema": _obj({"date": DATE, "index": {"type": "integer", "minimum": 0}}, ["date", "index"])},
     {"name": "set_weight", "description": "Record the morning weight in kg.",
-     "input_schema": _obj({"date": DATE, "kg": {"type": "number", "minimum": 30, "maximum": 200}}, ["date", "kg"])},
+     "input_schema": _obj({"date": DATE, "kg": {"type": "number", "minimum": 30, "maximum": 250}}, ["date", "kg"])},
     {"name": "set_creatine", "description": "Mark today's single 5 g creatine dose as taken (true) or not (false).",
      "input_schema": _obj({"date": DATE, "taken": {"type": "boolean"}}, ["date", "taken"])},
+    {"name": "log_water", "description": "Add what the user drank to the day's water, in ml (a glass 250, a small bottle 500, a large one 1500; water in a shake counts; coffee and tea count, alcohol doesn't). A negative ml corrects a mistake. Returns the day's total and target.",
+     "input_schema": _obj({"date": DATE, "ml": {"type": "integer", "minimum": -3000, "maximum": 3000}}, ["date", "ml"])},
     {"name": "load_workout_plan", "description": "Fill the day's workout with the planned exercises for its cycle day, in order with superset letters, weights pre-filled from the last session. with_reps=true also fills the suggested reps (use when the user says they did the plan as written).",
      "input_schema": _obj({"date": DATE, "with_reps": {"type": "boolean"}}, ["date", "with_reps"])},
     {"name": "log_exercise", "description": "Record the sets of one exercise (weight in kg x reps). Replaces that exercise's sets; adds the exercise if it is not in the workout yet. For an exercise that appears in several supersets (side bends, lateral raise), pass the superset letter.",
@@ -47,8 +52,9 @@ TOOLS: list[dict] = [
      "input_schema": _obj({"date": DATE, "name": {"type": "string"}, "superset": {"type": "string"}}, ["date", "name"])},
     {"name": "set_workout_done", "description": "Mark the day's workout as completed or not. Marking it done removes empty sets and empty exercise rows and keeps supersets together.",
      "input_schema": _obj({"date": DATE, "done": {"type": "boolean"}}, ["date", "done"])},
-    {"name": "skip_workout", "description": "Record that the user is not training on a planned training day (their decision: tired, busy, out). Removes planned exercises that have no reported reps, marks the day so the evening job doesn't log the workout from the plan, and the day breaks the training streak. Use set_workout_done instead if they did train.",
-     "input_schema": _obj({"date": DATE, "reason": {"type": "string", "description": "Short Hebrew reason, e.g. 'הופעה בערב'."}}, ["date", "reason"])},
+    {"name": "skip_workout", "description": "Record that the user is not training on a planned training day (their decision: tired, busy, out). Removes planned exercises that have no reported reps, marks the day so the evening job doesn't log the workout from the plan, takes the workout line out of the day's plan, and the day breaks the training streak. For today or a coming day it also deletes that day's gym event from Google Calendar (saying they won't train is their yes), unless keep_event is true. Use set_workout_done instead if they did train; to train later the same day use move_workout.",
+     "input_schema": _obj({"date": DATE, "reason": {"type": "string", "description": "Short Hebrew reason, e.g. 'הופעה בערב'."},
+                           "keep_event": {"type": "boolean", "description": "True only when they asked to keep the gym event in their calendar."}}, ["date", "reason"])},
     {"name": "add_note", "description": "Append a note to the day (sleep, hunger, pain) or to the workout.",
      "input_schema": _obj({"date": DATE, "text": {"type": "string"}, "target": {"type": "string", "enum": ["day", "workout"]}}, ["date", "text", "target"])},
     {"name": "skip_planned_meal", "description": "Mark a meal in today's plan as skipped or replaced (e.g. The user ate lunch out instead of the planned lunch), so it no longer counts. The rest of the day is then rebalanced.",
@@ -56,7 +62,7 @@ TOOLS: list[dict] = [
                            "reason": {"type": "string", "description": "Short Hebrew note, e.g. 'הוחלף בשווארמה'."}}, ["date", "item", "reason"])},
     {"name": "replace_planned_meal", "description": "Replace a meal in a day's plan with what the user will eat instead (a friend's place, a restaurant), with your estimate of its macros, so the day's plan still adds up. The meal stays in the plan (pinned) and the rest of the day is rebalanced. Use skip_planned_meal only when they won't eat that meal at all.",
      "input_schema": _obj({"date": DATE, "item": {"type": "string", "description": "Plan item name, e.g. 'ארוחת ערב'."},
-                           "description": {"type": "string", "description": "Short Hebrew: what and where, e.g. 'דייט ב-my yhai: עוף או סלמון עם אורז (הערכה)'."},
+                           "description": {"type": "string", "description": "Short Hebrew: what and where, e.g. 'מסעדה: עוף או סלמון עם אורז (הערכה)'."},
                            "p": {"type": "number"}, "f": {"type": "number"}, "c": {"type": "number"},
                            "time": {"type": "string", "description": "HH:MM, optional new time."}}, ["date", "item", "description", "p", "f", "c"])},
     {"name": "set_day_program", "description": "Change what a day is: a training day of a given program day, or a rest day (the user swaps or moves workouts). Training: sets type and cycleDay, loads that day's exercises with last weights (replacing planned rows without reps), creates a gym event if the calendar has none, moves it to start/end, and rebuilds the day's meal plan around it (pinned items stay). Rest: drops planned exercises without reps and rebuilds the plan; if a gym event remains, it is returned so you can ask the user whether to delete it (delete_gym_event). Program days: 1 push, 2 pull, 3 legs, 5 upper, 6 lower.",
@@ -64,16 +70,20 @@ TOOLS: list[dict] = [
                            "cycle_day": {"type": "integer", "enum": [1, 2, 3, 5, 6], "description": "Program day for a training day."},
                            "start": {"type": "string", "description": "HH:MM workout start (training days). Omit to use the first free slot from 09:00."},
                            "end": {"type": "string", "description": "HH:MM workout end, optional (default 90 min)."}}, ["date", "type"])},
-    {"name": "delete_gym_event", "description": "Delete the gym event on a date from Google Calendar. Only after the user said yes (e.g. a day they turned into a rest day).",
+    {"name": "delete_gym_event", "description": "Delete the gym event on a date from Google Calendar. Only after the user said yes (e.g. a day they turned into a rest day). skip_workout already deletes it.",
      "input_schema": _obj({"date": DATE}, ["date"])},
     {"name": "set_targets", "description": "Lasting change to the daily targets for training or rest days (kcal, protein, fat, carbs). Two steps: confirm=false returns a preview to show the user; after their yes, call again with the same values and confirm=true.",
      "input_schema": _obj({"day_type": {"type": "string", "enum": ["train", "rest"]},
                            "kcal": {"type": "number"}, "protein": {"type": "number"}, "fat": {"type": "number"}, "carbs": {"type": "number"},
                            "confirm": {"type": "boolean"}}, ["day_type", "confirm"])},
-    {"name": "set_week", "description": "Lasting change to which weekday is which program day (1 push, 2 pull, 3 legs, 4 rest, 5 upper, 6 lower, 7 rest). Pass only the weekdays that change. Two steps: preview (confirm=false), then apply after the user's yes (confirm=true, same values).",
+    {"name": "set_avoid", "description": "Foods the bot must never suggest by itself (plan, top-ups, on-the-go meals): an allergy, a diet, a dislike, or a food to leave out until a date. Pass the full list; it replaces the old one (get it from the context message). word: the Hebrew stem as it appears in food names, e.g. 'אגוז', 'יוגורט', 'ביצ'. Call it whenever the user says they can't or won't eat something. It doesn't rewrite a menu they already approved: offer update_meal_template for that.",
+     "input_schema": _obj({"items": {"type": "array", "items": _obj({"word": {"type": "string"}, "until": {"type": "string", "description": "YYYY-MM-DD, the last day. Omit when it is for good."},
+                                                                         "why": {"type": "string"}}, ["word"])}}, ["items"])},
+    {"name": "set_week", "description": "Lasting change to which weekday is which program day (1 push, 2 pull, 3 legs, 4 rest, 5 upper, 6 lower, 7 rest). Pass only the weekdays that change. train_at: the usual hour of the workout, when it changes. Two steps: preview (confirm=false), then apply after the user's yes (confirm=true, same values).",
      "input_schema": _obj({"days": {"type": "object", "description": "e.g. {\"wed\": 5, \"thu\": 4}; keys sun mon tue wed thu fri sat.",
                                     "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 7}},
-                           "confirm": {"type": "boolean"}}, ["days", "confirm"])},
+                           "train_at": {"type": "string", "description": "HH:MM"},
+                           "confirm": {"type": "boolean"}}, ["confirm"])},
     {"name": "update_exercise_plan", "description": "Lasting change to one program day's exercises: the full ordered list with superset letters. New exercise names are added to the library (give muscle). Two steps: preview (confirm=false) shows the change and the weekly sets per muscle; apply after the user's yes (confirm=true, same values).",
      "input_schema": _obj({"program_day": {"type": "integer", "enum": [1, 2, 3, 5, 6]},
                            "exercises": {"type": "array", "minItems": 1, "items": _obj({
@@ -90,11 +100,29 @@ TOOLS: list[dict] = [
                                "p": {"type": "number"}, "f": {"type": "number"}, "c": {"type": "number"}, "k": {"type": "number"}},
                                ["t", "n", "kind"])},
                            "confirm": {"type": "boolean"}}, ["day_type", "entries", "confirm"])},
-    {"name": "wolt_search", "description": "Restaurants on Wolt that deliver now, best rated first. where: an address or place in Israel; omit to use the user's last shared location (or their home if none). query: one word to match (e.g. 'עוף', 'סושי', 'poke', 'salad', 'בריאות'). Returns name, slug, delivery minutes, rating, price level, link.",
+    {"name": "wolt_search", "description": "Restaurants on Wolt that deliver now, best rated first (the rating weighted by how many people rated it), only places rated 8.5+ when there are enough. Places whose main thing is dessert or drinks, or a food on the user's hidden list, are left out unless the query asks for it. where: an address or place in Israel; omit to use the user's last shared location (or their home if none). query: the kind of food in one word (e.g. 'סושי', 'פוקי', 'עוף', 'גריל', 'סלט'); places where it is the specialty come first. Returns name, slug, delivery minutes, rating, ratings (how many), price level, specialty (the place's kinds of food, main first), signature (dishes Wolt shows for the place), link.",
      "input_schema": _obj({"where": {"type": "string"}, "query": {"type": "string"},
                            "max_minutes": {"type": "integer", "minimum": 10, "maximum": 120}}, [])},
-    {"name": "wolt_menu", "description": "The menu of one Wolt restaurant (slug from wolt_search): dishes by category with price and description. Drinks, desserts and dishes with beef or flour products are already left out.",
+    {"name": "wolt_menu", "description": "The menu of one Wolt restaurant (slug from wolt_search): dishes by category with price and description. Categories with main=true are the place's own thing (they hold its signature dishes) and come first; dishes with signature=true are the ones the place is known for. Drinks, desserts and the foods on the user's hidden list are already left out.",
      "input_schema": _obj({"slug": {"type": "string"}}, ["slug"])},
+    {"name": "find_recipes", "description": "The user's saved recipe book, best fit first. For each recipe: macros per serving, how many servings fit the meal (the server computes it: halves from 0.5 to 3), that portion's macros and what the meal still lacks after it, time, tags, ingredients, their rating and note. meal: a planned meal's name (e.g. 'ארוחת ערב') to fit that meal; omit to fit everything left on that date. query: a word to match in the name, tags or ingredients (e.g. 'עוף', 'סלמון', 'מהיר'). Steps are not included: read them with get_recipe once they pick one.",
+     "input_schema": _obj({"date": DATE, "meal": {"type": "string"}, "query": {"type": "string"},
+                           "max_minutes": {"type": "integer", "minimum": 1}}, ["date"])},
+    {"name": "get_recipe", "description": "One saved recipe in full: ingredients with amounts for the whole recipe, steps, servings, macros per serving, link, note.",
+     "input_schema": _obj({"id": {"type": "integer"}}, ["id"])},
+    {"name": "save_recipe", "description": "Save a recipe to the user's recipe book, or update one (pass its id, or the same name). Only when the user asks to keep it or says they liked it. Macros are for ONE serving; ingredients carry amounts for the whole recipe. Pass kcal only when it comes from the source; otherwise it is computed from the macros. Already adapted to what they don't eat.",
+     "input_schema": _obj({"id": {"type": "integer"}, "name": {"type": "string"},
+                           "servings": {"type": "number", "minimum": 0.5, "description": "How many servings the whole recipe makes."},
+                           "protein": {"type": "number", "minimum": 0}, "fat": {"type": "number", "minimum": 0}, "carbs": {"type": "number", "minimum": 0},
+                           "kcal": {"type": "number", "minimum": 0}, "minutes": {"type": "integer", "minimum": 1, "description": "Total time, prep and cooking."},
+                           "tags": {"type": "array", "items": {"type": "string"}, "description": "Short Hebrew words: main ingredient, meal, 'בישול מראש', 'מהיר'."},
+                           "ingredients": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "One per line with the amount, e.g. '600 ג׳ חזה עוף'."},
+                           "steps": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                           "url": {"type": "string"}, "note": {"type": "string", "description": "The user's own remark, e.g. 'פחות מלח', 'יצא יבש, 5 דקות פחות'."},
+                           "rating": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Only a rating the user gave."}},
+                          ["name", "servings", "protein", "fat", "carbs", "ingredients", "steps"])},
+    {"name": "delete_recipe", "description": "Remove a recipe from the user's recipe book by its id. Only when they ask.",
+     "input_schema": _obj({"id": {"type": "integer"}}, ["id"])},
     {"name": "set_at_home", "description": "The user stays home on this date, whatever the calendar says (at_home=true): on-the-go meals go back to their home versions and events no longer count as outings that day. at_home=false undoes it.",
      "input_schema": _obj({"date": DATE, "at_home": {"type": "boolean"}}, ["date", "at_home"])},
     {"name": "still_day", "description": "One-day change for a rest day on which the user stayed in one place (they told you, or the movement check found it). Lowers only that day's calories and carbs by a small amount the server computes (100-150 kcal), taken from the biggest carb meal still ahead; protein and fat don't move, and tomorrow is back to normal. Two steps: confirm=false returns a preview to show the user with the alternative of a 30-minute walk; apply only after their yes in a later message (confirm=true). undo=true takes it back. It's an estimate of calories burned: never say anything about burning fat.",
@@ -110,6 +138,11 @@ TOOLS: list[dict] = [
     {"name": "set_plan_time", "description": "Change the time of one item in a day's plan (e.g. lunch to 15:00). The item is pinned: later re-planning keeps it.",
      "input_schema": _obj({"date": DATE, "item": {"type": "string", "description": "Plan item name, e.g. 'ארוחת צהריים'."},
                            "time": {"type": "string", "description": "HH:MM"}}, ["date", "item", "time"])},
+    {"name": "set_sleep", "description": "Hours the user slept the night before a date (they usually tap it on the morning message; use this when they write it). Shows in the weekly review.",
+     "input_schema": _obj({"date": DATE, "hours": {"type": "number", "minimum": 0, "maximum": 16}}, ["date", "hours"])},
+    {"name": "late_day", "description": "Today started late or fell apart (the user woke late, didn't sleep, is sick, or nothing was eaten by midday): the meals not eaten yet, missed ones too, move into the hours left, one every 2 hours until bed; the planned snacks drop first, then the smallest meal joins its neighbour. Meals around a workout still ahead, on-the-go meals and meals pinned ahead stay. The target stays the same; protein comes first and at most one top-up is added, so they aren't pushed to eat the whole day in a few hours. Today only, no preview needed (a one-day plan change).",
+     "input_schema": _obj({"date": DATE, "start": {"type": "string", "description": "HH:MM of the first meal. Omit for 15 minutes from now."},
+                           "bed": {"type": "string", "description": "HH:MM of the last meal. Omit for the plan's last meal, at least 6 hours after the first, 23:30 at the latest."}}, ["date"])},
     {"name": "get_drive_time", "description": "Live drive time from Waze, from the user's current location (their Telegram live location) to a destination: minutes, km, route and arrival time. depart_at: leave later than now (Waze predicts the traffic for that hour). Use for every 'how long to X'.",
      "input_schema": _obj({"destination": {"type": "string", "description": "Address or place name, Hebrew or English, e.g. 'תל אביב', 'רחוב הרצל 1, ראשון לציון'."},
                            "depart_at": {"type": "string", "description": "YYYY-MM-DD HH:MM, Israel time. Omit for now."}}, ["destination"])},
@@ -127,7 +160,7 @@ TOOLS: list[dict] = [
      "input_schema": _obj({"fact": {"type": "string"}}, ["fact"])},
     {"name": "forget", "description": "Delete a saved fact by its number in the notes list.",
      "input_schema": _obj({"index": {"type": "integer", "minimum": 0}}, ["index"])},
-    {"name": "week_summary", "description": "Last 7 vs previous 7 days: average weight and change, average calories and protein, workouts, sets per muscle over the last 6 days.",
+    {"name": "week_summary", "description": "Last 7 vs previous 7 days: average weight and change, average calories and protein, workouts, sets per muscle over the last 6 days. review: Sunday's weekly review as of now (4-week weight trend in kg a week, % of the calorie target on logged days, fallen days, stalled lifts, weeks since the last deload, and the one change the rules propose).",
      "input_schema": _obj({}, [])},
 ]
 
@@ -149,6 +182,7 @@ def _day_view(store: Store, ds: str) -> dict:
         "date": ds, "label": domain.day_label(domain.parse_date(ds)), "type": d["type"],
         "cycleDay": d["cycleDay"] or domain.planned_cycle(domain.parse_date(ds)),
         "weight": d["weight"], "creatine_5g_taken": domain.creatine_taken(d),
+        "water_ml": d.get("water") or 0, "water_target_ml": domain.water_target(d),
         "meals": [{"index": i, "name": x["n"], "p": x["p"], "f": x["f"], "c": x["c"], "kcal": domain.kcal(x)} for i, x in enumerate(d["items"])],
         "totals": {k: round(v) for k, v in t.items()}, "target": domain.day_target(d), "target_change_today": d.get("targetAdj"),
         "left": {k: round(v) for k, v in rem.items()},
@@ -322,6 +356,71 @@ class ToolRunner:
     async def t_wolt_menu(self, a):
         return await wolt.menu(a["slug"].strip())
 
+    # ---------- recipes ----------
+
+    def _recipes(self) -> list[dict]:
+        return domain.norm_recipes(self.store.data("config/recipes"))
+
+    def _recipe(self, rid: int) -> dict:
+        r = next((x for x in self._recipes() if x["id"] == int(rid)), None)
+        if r is None:
+            raise ValueError(f"no recipe with id {rid}; call find_recipes for the list")
+        return r
+
+    async def t_find_recipes(self, a):
+        ds = a["date"]
+        domain.parse_date(ds)
+        d = self.store.day(ds)
+        budget = domain.meal_budget(d, domain.day_plan(self.store.schedule(), d), (a.get("meal") or "").strip() or None)
+        q, max_min = (a.get("query") or "").strip().lower(), int(a.get("max_minutes") or 0)
+        book = self._recipes()
+        hits = [r for r in book
+                if (not q or q in " ".join([r["name"], *r["tags"], *r["ingredients"]]).lower())
+                and (not max_min or (r.get("minutes") or 10 ** 6) <= max_min)]
+        out = []
+        for r in hits:
+            portion = domain.recipe_portion(r, budget)
+            out.append({"id": r["id"], "name": r["name"], "minutes": r.get("minutes"), "tags": r["tags"],
+                        "rating": r.get("rating"), "note": r.get("note"), "ingredients": r["ingredients"],
+                        "makes_servings": r["servings"],
+                        "per_serving": {"k": domain.kcal(r), "p": round(r["p"]), "f": round(r["f"]), "c": round(r["c"])},
+                        "portion": portion, "miss": domain.recipe_miss(portion, budget)})
+        out.sort(key=lambda x: (x["miss"], -(x["rating"] or 0)))
+        return {"budget": budget, "in_book": len(book), "recipes": out[:8],
+                "note": "portion.short = what the budget still lacks after that portion (negative = over). Macros are estimates unless the recipe's source gave them."}
+
+    async def t_get_recipe(self, a):
+        r = self._recipe(a["id"])
+        return {**r, "per_serving_kcal": domain.kcal(r)}
+
+    async def t_save_recipe(self, a):
+        book = self._recipes()
+        name = a["name"].strip()
+        if not name:
+            raise ValueError("the recipe needs a name")
+        old = self._recipe(a["id"]) if a.get("id") is not None else next((x for x in book if x["name"] == name), None)
+        r = {"id": old["id"] if old else max((x["id"] for x in book), default=0) + 1, "name": name,
+             "servings": a["servings"], "p": a["protein"], "f": a["fat"], "c": a["carbs"], "k": a.get("kcal"),
+             "minutes": a.get("minutes"), "tags": a.get("tags") or (old or {}).get("tags"),
+             "ingredients": a["ingredients"], "steps": a["steps"],
+             "url": a.get("url") or (old or {}).get("url"), "note": a.get("note") or (old or {}).get("note"),
+             "rating": a.get("rating") or (old or {}).get("rating"),
+             "added": old["added"] if old else domain.today().isoformat()}
+        r = domain.norm_recipes({"items": [r]})[0]
+        if not r["ingredients"] or not r["steps"]:
+            raise ValueError("a recipe needs ingredients and steps")
+        book = [r if x["id"] == r["id"] else x for x in book] if old else book + [r]
+        self.store.set("config/recipes", {"items": book})
+        self.changed = True
+        return {"saved": True, "updated": bool(old), "id": r["id"], "name": r["name"], "per_serving_kcal": domain.kcal(r), "in_book": len(book)}
+
+    async def t_delete_recipe(self, a):
+        r = self._recipe(a["id"])
+        book = [x for x in self._recipes() if x["id"] != r["id"]]
+        self.store.set("config/recipes", {"items": book})
+        self.changed = True
+        return {"deleted": True, "name": r["name"], "in_book": len(book)}
+
     async def t_set_at_home(self, a):
         ds, at_home = a["date"], bool(a["at_home"])
         sched = self.store.schedule()
@@ -330,7 +429,7 @@ class ToolRunner:
             d["atHome"] = at_home
             if at_home:
                 plan = d.get("plan") or [dict(x) for x in domain.day_plan(sched, d)]
-                domain.reconcile_away(plan, [], 0, sched[d["type"]])
+                domain.reconcile_away(plan, [], 0, domain.meal_template(sched, d["type"], ds), ds)
                 d["plan"] = plan
         self._edit(ds, f)
         changes = self.rebalance(ds)
@@ -377,6 +476,10 @@ class ToolRunner:
     async def t_set_weight(self, a):
         self._edit(a["date"], lambda d: d.__setitem__("weight", round(float(a["kg"]), 1)))
         return {"ok": True, "weight": round(float(a["kg"]), 1)}
+
+    async def t_log_water(self, a):
+        v = self._edit(a["date"], lambda d: d.__setitem__("water", max(0, (d.get("water") or 0) + int(a["ml"]))))
+        return {"water_ml": v["water_ml"], "target_ml": v["water_target_ml"], "left_ml": max(0, v["water_target_ml"] - v["water_ml"])}
 
     async def t_set_creatine(self, a):
         v = self._edit(a["date"], lambda d: d.__setitem__("cr", [bool(a["taken"]), False]))
@@ -495,7 +598,7 @@ class ToolRunner:
             "date": ds, "label": domain.day_label(d), "cycleDay": cd, "name": domain.CYCLE[cd], "type": day["type"],
             "plan": domain.day_plan(self.store.schedule(), day),
             "workout": domain.workout_lines(self.store.days(), items, plans, cd, ds) if day["type"] == "train" else [],
-            "cooking": domain.PREP.get(d.weekday()), "calendar": events,
+            "cooking": domain.PREP.get(d.weekday()) if menu.is_example(self.store) else None, "calendar": events,
         }
 
     async def t_move_workout(self, a):
@@ -562,8 +665,24 @@ class ToolRunner:
             w["skipped"], w["done"], w["fromPlan"] = True, False, False
             line = f"אין אימון היום: {a['reason'].strip()}"
             w["notes"] = (w["notes"] + "\n" if w["notes"] else "") + line
+            for x in d.get("plan") or []:  # the plan card and the reminders no longer show a workout
+                if x["kind"] == "train":
+                    x["kind"], x["d"] = "other", line
         d = self._edit(a["date"], f)
-        return {"ok": True, "skipped": True, "kept_exercises": [e["name"] for e in d["workout"]["exercises"]]}
+        out = {"ok": True, "skipped": True, "kept_exercises": [e["name"] for e in d["workout"]["exercises"]]}
+        d0 = domain.parse_date(a["date"])
+        if not a.get("keep_event") and d0 >= domain.today() and self.cal and self.cal.enabled:
+            try:
+                g = self.cal.gym_event(await asyncio.to_thread(self.cal.events_on, d0))
+                if g is not None:
+                    await asyncio.to_thread(self.cal.delete_event, g["id"])
+                    out["gym_event_deleted"] = g["start"].strftime("%H:%M")
+                else:
+                    out["gym_event"] = "none in the calendar"
+            except Exception as e:  # the skip is saved; say the calendar part failed
+                log.exception("gym event delete failed")
+                out["gym_event_error"] = str(e)[:200]
+        return out
 
     async def t_set_reminder(self, a):
         self.changed = True
@@ -587,12 +706,13 @@ class ToolRunner:
                 new[k] = float(a[arg])
         macro_k = new["p"] * 4 + new["f"] * 9 + new["c"] * 4
         preview = {"day_type": typ, "before": cur["targets"][typ], "after": new,
-                   "kcal_from_macros": round(macro_k), "fat_floor_65_ok": new["f"] >= 65}
+                   "kcal_from_macros": round(macro_k), "fat_floor_ok": new["f"] >= 0.7 * domain.PERSON.get("weight", 70)}
         if not self._gate("set_targets", a):
-            return {"preview": preview, "needs_ben_yes": True}
+            return {"preview": preview, "needs_their_yes": True}
         cur["targets"][typ] = new
         self.store.set("config/program", cur)
         self.store.program()
+        menu.refit(self.store)
         self.changed = True
         self._note(f"יעדי יום {'אימון' if typ == 'train' else 'מנוחה'}: {new['k']:g} קק״ל, {new['p']:g} חלבון, {new['f']:g} שומן, {new['c']:g} פחמימות")
         return {"applied": True, **preview}
@@ -600,11 +720,12 @@ class ToolRunner:
     def onboarding_targets(self, targets: dict, confirm: bool) -> dict:
         """Both day types at once, from the questionnaire. The same preview-then-yes as set_targets."""
         if not self._gate("onboarding_targets", {"targets": targets, "confirm": confirm}):
-            return {"preview": targets, "needs_ben_yes": True}
+            return {"preview": targets, "needs_their_yes": True}
         cur = self._program_doc()
         cur["targets"].update({typ: {k: float(v) for k, v in targets[typ].items()} for typ in ("train", "rest")})
         self.store.set("config/program", cur)
         self.store.program()
+        menu.refit(self.store)
         self.changed = True
         self._note("יעדים מהשאלון: " + "; ".join(
             f"{'אימון' if typ == 'train' else 'מנוחה'} {t['k']:g} קק״ל, {t['p']:g} חלבון, {t['f']:g} שומן, {t['c']:g} פחמימות"
@@ -634,12 +755,16 @@ class ToolRunner:
         if meal is None:
             return {"nothing_left": True, "note": "no carb meal left in today's plan, so there is nothing to change"}
         c = min(round(k / 4), int(meal["c"]))  # never promise more than that meal has
-        k = min(k, c * 4)
         before = domain.TARGETS["rest"]["k"]
+        from . import onboarding  # it imports this module
+        k = min(k, c * 4, before - onboarding.calorie_floor(self.store))
+        if k < 50:
+            return {"nothing_left": True, "note": "the target is already at its lowest: suggest the walk, food unchanged"}
+        k, c = round(k), round(k / 4)
         preview = {"kcal": k, "carbs": c, "before": before, "after": before - k, "meal": meal["n"],
                    "protein_and_fat": "unchanged", "alternative": f"{movement.WALK_MIN} minutes of walking, food unchanged"}
         if not self._gate("still_day", {"date": ds, "kcal": k, "meal": meal["n"], "confirm": a.get("confirm")}):
-            return {"preview": preview, "needs_ben_yes": True}
+            return {"preview": preview, "needs_their_yes": True}
 
         def f(x):
             x["targetAdj"] = {"k": -k, "c": -c, "why": "לא זז מהמקום", "meal": meal["n"]}
@@ -658,7 +783,7 @@ class ToolRunner:
             alarms.add(self.store, f"{ds} {at}", f"{movement.WALK_MIN} דקות הליכה, בקצב נוח.", "none")
 
         def f(d):
-            d["notes"] = (d["notes"] + "\n" if d["notes"] else "") + f"{movement.NOTE} בחר {movement.WALK_MIN} דקות הליכה, בלי שינוי באוכל."
+            d["notes"] = (d["notes"] + "\n" if d["notes"] else "") + f"{movement.NOTE} {domain.say("[[בחר|בחרה]]")} {movement.WALK_MIN} דקות הליכה, בלי שינוי באוכל."
         self._edit(ds, f)
         return at
 
@@ -666,7 +791,10 @@ class ToolRunner:
         cur = self._program_doc()
         days = {k: int(v) for k, v in (a.get("days") or {}).items()}
         bad = [k for k in days if k not in domain.WEEK_KEYS or not 1 <= days[k] <= 7]
-        if bad or not days:
+        at = a.get("train_at")
+        if at and not 5 * 60 <= (domain.minutes(at) or 0) <= 21 * 60:
+            raise ValueError("train_at must be HH:MM between 05:00 and 21:00")
+        if bad or not (days or at):
             raise ValueError(f"days must map {domain.WEEK_KEYS} to 1-7; bad: {bad}")
         week = {**cur["week"], **days}
         name = lambda w: {k: f"{n} {domain.CYCLE[n]}" for k, n in w.items()}
@@ -679,16 +807,33 @@ class ToolRunner:
             key = domain.WEEK_KEYS[(d.weekday() + 1) % 7]
             if doc and doc.get("cycleDay") and doc["cycleDay"] != week[key] and key in days:
                 saved.append(f"{d.isoformat()} ({key}) is saved as day {doc['cycleDay']}")
-        preview = {"before": name(cur["week"]), "after": name(week), "already_planned_days": saved}
+        preview = {"before": name(cur["week"]), "after": name(week), "already_planned_days": saved,
+                   "train_at": at or domain.hm(domain.train_at())}
         if not self._gate("set_week", a):
-            return {"preview": preview, "needs_ben_yes": True}
+            return {"preview": preview, "needs_their_yes": True}
         cur["week"] = week
+        if at:
+            cur["trainAt"] = at
         self.store.set("config/program", cur)
-        self.store.program()
+        menu.refit(self.store)
         self.changed = True
-        self._note("ימי האימון בשבוע: " + ", ".join(f"{k} {domain.CYCLE[n]}" for k, n in week.items()))
+        self._note("ימי האימון בשבוע: " + ", ".join(f"{k} {domain.CYCLE[n]}" for k, n in week.items()) + f". שעת האימון: {preview['train_at']}")
         return {"applied": True, **preview,
                 "next": "already planned days keep their old program; call set_day_program for them if the user wants"}
+
+    async def t_set_avoid(self, a):
+        items = []
+        for x in a["items"]:
+            word, until = str(x.get("word") or "").strip(), str(x.get("until") or "").strip()
+            if len(word) < 2 or (until and not domain.DATE_RE.match(until)):
+                raise ValueError("each item needs a word of two letters or more, and until as YYYY-MM-DD")
+            items.append({"word": word, "until": until, "why": str(x.get("why") or "")[:60]})
+        self.store.set("config/avoid", {"items": items})
+        resized = menu.refit(self.store)
+        in_menu = sorted({x["n"] for rows in self.store.schedule().values() for x in rows
+                          if x.get("kind") == "meal" and domain.has_avoided(x.get("d", ""), "")})
+        self.changed = True
+        return {"saved": items, "example_menu_updated": resized, "approved_menu_still_has_them_in": in_menu}
 
     async def t_update_exercise_plan(self, a):
         day = int(a["program_day"])
@@ -730,7 +875,7 @@ class ToolRunner:
                    "after": [(r.get("ss") or "-") + ":" + r["name"] for r in rows], "new_library_items": new_items,
                    "weekly_direct_sets_after": weekly}
         if not self._gate("update_exercise_plan", a):
-            return {"preview": preview, "needs_ben_yes": True}
+            return {"preview": preview, "needs_their_yes": True}
         out_plans = {str(n): [{"name": r["name"], **({"ss": r["ss"]} if r.get("ss") else {})} for r in arr] for n, arr in plans.items()}
         self.store.set("config/exercises", {"items": items, "plans": out_plans})
         self.changed = True
@@ -760,7 +905,7 @@ class ToolRunner:
                    "totals": tot, "targets": domain.TARGETS[typ],
                    "before_totals": {"k": round(sum(domain.kcal(x) for x in cur[typ] if "p" in x))}}
         if not self._gate("update_meal_template", a):
-            return {"preview": preview, "needs_ben_yes": True}
+            return {"preview": preview, "needs_their_yes": True}
         self.store.set("config/schedule", {**cur, typ: entries})
         self.changed = True
         self._note(f"תבנית ארוחות ליום {'אימון' if typ == 'train' else 'מנוחה'}: " + ", ".join(f"{x['t']} {x['n']}" for x in entries)
@@ -782,7 +927,80 @@ class ToolRunner:
         return {"removed": removed["text"]}
 
     async def t_week_summary(self, a):
-        return week_summary(self.store)
+        from . import onboarding  # it imports this module
+        items, plans = self.store.library()
+        today = domain.today()
+        return {**week_summary(self.store), "review": domain.weekly_review(self.store.days(), today, items, plans, weekly_skip(self.store, today),
+                                                                           onboarding.calorie_floor(self.store))}
+
+    async def t_set_sleep(self, a):
+        h = float(a["hours"])
+        if not 0 <= h <= 16:
+            raise ValueError("hours must be 0-16")
+        v = self._edit(a["date"], lambda d: d.update(sleep=h))
+        return {"ok": True, "date": v["date"], "sleep": h}
+
+    async def t_late_day(self, a):
+        return self.late_day(a["date"], a.get("start"), a.get("bed"))
+
+    def late_day(self, ds: str, start: Optional[str] = None, bed: Optional[str] = None) -> dict:
+        """The rest of today squeezed into the hours left (domain.late_day), then rebalanced."""
+        now = domain.now()
+        if ds != now.date().isoformat():
+            raise ValueError("late_day works on today only")
+        s, b = (domain.minutes(start) if start else now.hour * 60 + now.minute + 15), (domain.minutes(bed) if bed else None)
+        if s is None or (bed and b is None):
+            raise ValueError("start and bed must be HH:MM")
+        d = self.store.day(ds)
+        plan, moved = domain.late_day(d, domain.day_plan(self.store.schedule(), d), s, b)
+        if not moved:
+            return {"ok": False, "why": "nothing left to move, or no time left today"}
+        d["plan"] = plan
+        self.store.save_day(d)
+        self.changed = True
+        changes = self.rebalance(ds)
+        plan = domain.day_plan(self.store.schedule(), self.store.day(ds))
+        return {"ok": True, "moved": moved, "plan_changes": changes,
+                "plan": [{"t": x["t"], "n": x["n"], "d": x.get("d", ""), "kcal": round(domain.kcal(x)) if "p" in x else None,
+                          "p": x.get("p")} for x in plan if x["kind"] in ("meal", "train") or x.get("late")]}
+
+    def weekly_apply(self, p: dict) -> str:
+        """The user tapped yes on the weekly review's proposal: apply it. Returns the reply in Hebrew."""
+        cur = self._program_doc()
+        if p["kind"] in ("add", "cut"):
+            for typ in ("train", "rest"):
+                t = cur["targets"][typ]
+                t["k"], t["c"] = t["k"] + p["k"], max(0.0, t["c"] + p["c"])
+            self.store.set("config/program", cur)
+            self.store.program()
+            menu.refit(self.store)
+            tr, rs = cur["targets"]["train"], cur["targets"]["rest"]
+            self._note(f"מהסיכום השבועי: {p['k']:+g} קק״ל ליום ({p['c']:+g} ג׳ פחמימות). אימון {tr['k']:g} קק״ל, מנוחה {rs['k']:g} קק״ל")
+            return (f"סגור. מעכשיו: {tr['k']:,.0f} קק״ל ביום אימון ו-{rs['k']:,.0f} ביום מנוחה "
+                    f"({p['c']:+g} ג׳ פחמימות). בודקים שוב בעוד שלושה שבועות.")
+        if p["kind"] == "deload":
+            cur["deload"] = {"from": p["from"], "to": p["to"]}
+            self.store.set("config/program", cur)
+            self.store.program()
+            f, t = domain.parse_date(p["from"]), domain.parse_date(p["to"])
+            self._note(f"שבוע הקלה {f.day}.{f.month}–{t.day}.{t.month}: חצי מהסטים, אותם משקלים")
+            return (f"סגור. שבוע הקלה מ-{f.day}.{f.month} עד {t.day}.{t.month}: חצי מהסטים בכל תרגיל, באותם משקלים. "
+                    "התוכנית והתזכורות יראו את זה.")
+        raise ValueError(f"unknown proposal {p['kind']}")
+
+
+def weekly_skip(store: Store, d: dt.date) -> frozenset:
+    """Proposals not to repeat: one the user declined in the last two weeks; a calorie change they approved less than
+    three weeks ago (the scale needs that long to show it)."""
+    out = set()
+    for back in (7, 14):
+        rec = json.loads(store.get_meta(f"weekly:{(d - dt.timedelta(days=back)).isoformat()}") or "{}")
+        kind = (rec.get("proposal") or {}).get("kind")
+        if kind and rec.get("answer") == "no":
+            out.add(kind)
+        if kind in ("add", "cut") and rec.get("answer") == "yes":
+            out |= {"add", "cut"}
+    return frozenset(out)
 
 
 def week_summary(store: Store) -> dict:

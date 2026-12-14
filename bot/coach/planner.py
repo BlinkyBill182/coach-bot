@@ -29,7 +29,7 @@ async def plan_day(store: Store, cal: Calendar, d: dt.date, start_min: Optional[
     day = store.day(ds)
     cd = domain.cycle_day(store.data(f"log/{ds}"), d)
     typ = domain.day_type(store.data(f"log/{ds}"), d)
-    template = store.schedule()[typ]
+    template = domain.meal_template(store.schedule(), typ, ds)
     events, busy = [], []
     if cal.enabled:
         try:
@@ -37,20 +37,21 @@ async def plan_day(store: Store, cal: Calendar, d: dt.date, start_min: Optional[
             busy = cal.busy_minutes(events, d)
         except Exception:  # calendar trouble must not block planning
             log.exception("calendar read failed")
-    preferred = domain.MORNING_START  # the user: always the morning, from 09:00
+    preferred = domain.train_at()
     conflict = False
     start = None
     if typ == "train":
         if start_min is not None:
             start = start_min
         else:
-            start = domain.find_slot(busy, d, preferred=preferred, duration=dur)
-            if start is None:
-                start, conflict = preferred, True
+            start = domain.find_slot(busy, d, preferred=preferred, duration=dur, earliest=min(preferred, domain.MORNING_START))
+            if start is None:  # no free slot: the morning, but inside the gym's hours
+                open_m, close_m = domain.GYM_HOURS[d.weekday()]
+                start, conflict = max(open_m, min(preferred, close_m - dur)), True
     pins = [x for x in (day.get("plan") or []) if x.get("pinned")]
     travel = await live_travel(store, events, d)
     away = [] if day.get("atHome") else domain.away_windows(events, d, travel)
-    plan = domain.build_plan(template, start, dur, busy, away, pins)
+    plan = domain.build_plan(template, start, dur, busy, away, pins, ds)
     day["plan"] = plan
     day["cycleDay"] = cd
     day["type"] = typ
@@ -64,13 +65,13 @@ async def plan_day(store: Store, cal: Calendar, d: dt.date, start_min: Optional[
         except Exception:
             log.exception("creating the gym event failed")
     if move_event and typ == "train" and cal.enabled and events:
-        gym = cal.gym_event(events)
-        if gym is not None:
-            cur = gym["start"].hour * 60 + gym["start"].minute
+        gev = cal.gym_event(events)
+        if gev is not None:
+            cur = gev["start"].hour * 60 + gev["start"].minute
             items, plans = store.library()
             lines = domain.workout_lines(store.days(), items, plans, cd, ds)
             try:
-                await asyncio.to_thread(cal.move_gym, gym, d, start, dur,
+                await asyncio.to_thread(cal.move_gym, gev, d, start, dur,
                                         f"Day {cd} – {domain.CYCLE[cd]}", lines)
                 moved = cur != start
             except Exception:
@@ -88,10 +89,16 @@ async def live_travel(store: Store, events: list[dict], d: dt.date) -> dict:
 async def refresh_today(store: Store, cal: Calendar, d: dt.date, now_min: int) -> dict:
     """Check the saved plan against the calendar as it is now, and fix what no longer holds.
 
-    Returns {"read": calendar was read, "has_gym": a gym event exists, "changes": [...], "gym_moved": "HH:MM" or None}.
-    Calendar trouble leaves everything as it is.
+    Returns {"read": calendar was read, "has_gym": a gym event exists, "changes": [...], "gym_moved": "HH:MM" or None,
+    "clash": None or {"title", "moved_to": "HH:MM" or None}}. Calendar trouble leaves everything as it is.
+
+    - The user moved the gym event themselves: the plan follows their time.
+    - Something new sits on the workout: the workout moves to the next free slot today (they approved moving
+      the gym event), once per clashing event, so a time they then pick by hand is left alone.
+    - An outing that is gone, or a new one: meals switch between home and on-the-go.
+    - A coming meal inside a meeting: it moves to the nearest free time.
     """
-    out = {"read": False, "has_gym": None, "changes": [], "gym_moved": None}
+    out = {"read": False, "has_gym": None, "changes": [], "gym_moved": None, "clash": None}
     if not cal or not cal.enabled:
         return out
     try:
@@ -116,16 +123,44 @@ async def refresh_today(store: Store, cal: Calendar, d: dt.date, now_min: int) -
             await plan_day(store, cal, d, start_min=start, move_event=False, duration=dur)
             out["gym_moved"] = domain.hm(start)
             return out
+    busy = busy_events(cal, events, d)
+    if (gym is not None and train is not None and day["type"] == "train" and not day["workout"]["done"]
+            and not day["workout"].get("skipped")):
+        start = gym["start"].hour * 60 + gym["start"].minute
+        dur = max(15, int((gym["end"] - gym["start"]).total_seconds() // 60))
+        hit = domain.clash(busy, start, start + dur, travel=10)
+        key = f"{ds}:clash:{hit[3] if hit else ''}"
+        if hit and start > now_min + 30 and store.mark_sent(key):
+            earliest = max(domain.MORNING_START, -(-(now_min + 60) // 30) * 30)  # an hour to get going, on the half hour
+            new = domain.find_slot([(b[0], b[1]) for b in busy], d, preferred=start, duration=dur, earliest=earliest)
+            out["clash"] = {"title": hit[2], "moved_to": domain.hm(new) if new is not None else None}
+            if new is not None:
+                await plan_day(store, cal, d, start_min=new, move_event=True, duration=dur)
+                return out
     windows = [] if day.get("atHome") else domain.away_windows(events, d, store.travel())
     before = json.dumps(plan, sort_keys=True)
-    out["changes"] = domain.reconcile_away(plan, windows, now_min, store.schedule()[day["type"]])
+    out["changes"] = domain.reconcile_away(plan, windows, now_min, domain.meal_template(store.schedule(), day["type"], ds), ds)
+    t0 = domain.minutes(train["t"]) if train is not None and day["type"] == "train" else None
+    out["changes"] += domain.reconcile_busy(plan, [b[:3] for b in busy], now_min, t0)
     if json.dumps(plan, sort_keys=True) != before:
         day["plan"] = plan
         store.save_day(day)
     return out
 
 
-async def retime_away(store: Store, cal: Calendar, d: dt.date, min_shift: int = 0) -> dict[str, str]:
+def busy_events(cal: Calendar, events: list[dict], d: dt.date) -> list[tuple]:
+    """(start, end, title, id) in minutes of today's timed events, the gym event left out."""
+    out = []
+    for e in events:
+        if e.get("all_day") or cal.is_gym(e):
+            continue
+        s = e["start"] if e["start"].date() == d else dt.datetime.combine(d, dt.time(0), domain.TZ)
+        en = e["end"] if e["end"].date() == d else dt.datetime.combine(d, dt.time(23, 59), domain.TZ)
+        out.append((s.hour * 60 + s.minute, en.hour * 60 + en.minute, e.get("title") or "", e.get("id") or e.get("title") or ""))
+    return out
+
+
+async def retime_away(store: Store, cal: Calendar, d: dt.date, min_shift: int = 0, only: Optional[set] = None) -> dict[str, str]:
     """Recompute 'leave' times for the away meals in a saved day plan, after a travel time or the traffic changed.
 
     Only the departure times move (and the packing reminder with them); meals, skips and pins stay.
@@ -142,7 +177,7 @@ async def retime_away(store: Store, cal: Calendar, d: dt.date, min_shift: int = 
         log.exception("calendar read failed")
         return {}
     travel = await live_travel(store, events, d)
-    out = domain.retime_away(plan, domain.away_windows(events, d, travel), min_shift)
+    out = domain.retime_away(plan, domain.away_windows(events, d, travel), min_shift, only)
     if out:
         store.save_day(day)
     return out
@@ -162,8 +197,9 @@ async def traffic_check(store: Store, cal: Calendar, d: dt.date, now_min: int) -
     if not [lv for lv in due if store.mark_sent(f"{ds}:eta:{lv}")]:
         return []
     old = {x["away"]: x["leave"] for x in plan if x.get("away") and x.get("leave")}
+    due_titles = {t for t, lv in old.items() if lv in due}  # never an outing that already left (2026-12-03)
     out = []
-    for title, new in (await retime_away(store, cal, d, TRAFFIC_SHIFT)).items():
+    for title, new in (await retime_away(store, cal, d, TRAFFIC_SHIFT, due_titles)).items():
         if old.get(title) in due:
             store.mark_sent(f"{ds}:eta:{new}")  # checked just now; don't ask again for the new time
         if title in old:

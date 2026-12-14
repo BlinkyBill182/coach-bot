@@ -20,6 +20,10 @@ SEGMENT = re.compile(r"^[A-Za-z0-9_\-.~:@+]{1,200}$")
 # Stays on the server: never in scripts/export.py, even if you keep that export somewhere safe.
 # pending can hold a photo sent while the API had no credit; the other two are where the user is.
 PRIVATE_META = ("kv:pending", "kv:last_location", "kv:move_state")
+# The tool log goes to the GitHub backup without these: location tools whole, and location fields of any tool.
+PRIVATE_TOOLS = ("get_drive_time", "wolt_search")
+LOCATION_KEYS = ("destination", "where", "location", "address", "lat", "lon", "latitude", "longitude", "place")
+TOOLLOG_DAYS = 60
 
 
 def check_path(path: str, doc: bool) -> list[str]:
@@ -63,6 +67,9 @@ class Store:
                   id INTEGER PRIMARY KEY AUTOINCREMENT, fire REAL NOT NULL, text TEXT NOT NULL,
                   repeat TEXT NOT NULL DEFAULT 'none', active INTEGER NOT NULL DEFAULT 1,
                   created REAL NOT NULL, last_sent REAL);
+                CREATE TABLE IF NOT EXISTS toollog(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, turn TEXT NOT NULL, name TEXT NOT NULL,
+                  args TEXT NOT NULL, result TEXT NOT NULL, error INTEGER NOT NULL);
                 """
             )
 
@@ -144,7 +151,9 @@ class Store:
         if domain.is_empty(d):
             self.delete(path)
             return
-        body = {k: d[k] for k in ("date", "type", "cycleDay", "weight", "cr", "items", "workout", "notes", "closed", "atHome", "targetAdj", "plan")}
+        body = {k: d[k] for k in ("date", "type", "cycleDay", "weight", "cr", "items", "workout", "notes", "closed", "atHome", "targetAdj", "plan", "water")}
+        if d.get("sleep") is not None:
+            body["sleep"] = d["sleep"]
         self.set(path, body)
 
     def library(self) -> tuple[list[dict], dict]:
@@ -154,17 +163,14 @@ class Store:
         return domain.norm_schedule(self.data("config/schedule"))
 
     def program(self) -> dict:
-        """config/program (targets, week), applied to domain so every rule uses the live values."""
+        """config/program (targets, week) and config/avoid, applied to domain so every rule uses the live values."""
+        domain.PERSON.clear()
+        domain.PERSON.update({k: v for k, v in ((self.data("config/onboarding") or {}).get("answers") or {}).items() if k in ("sex", "goal", "weight")})
+        domain.apply_avoid(self.data("config/avoid"))
         return domain.apply_program(self.data("config/program"))
 
     def travel(self) -> dict:
         return domain.norm_travel(self.data("config/travel"))
-
-    def profile_notes(self) -> list[dict]:
-        return (self.data("config/profile") or {}).get("notes") or []
-
-    def set_profile_notes(self, notes: list[dict]) -> None:
-        self.set("config/profile", {"notes": notes})
 
     def load_starter(self, folder: str) -> list[str]:
         """A new install gets the starter plan (bot/starter/<collection>/<id>.json); existing documents stay as they are."""
@@ -179,6 +185,12 @@ class Store:
                         written.append(path)
         return written
 
+    def profile_notes(self) -> list[dict]:
+        return (self.data("config/profile") or {}).get("notes") or []
+
+    def set_profile_notes(self, notes: list[dict]) -> None:
+        self.set("config/profile", {"notes": notes})
+
     # ---------- backups ----------
 
     def backup_to(self, dest: str) -> None:
@@ -190,6 +202,35 @@ class Store:
         finally:
             out.close()
 
+    # ---------- what the bot's tools did ----------
+
+    def add_toollog(self, turn: str, name: str, args: Any, result: str, error: bool) -> None:
+        a = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, default=str)
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO toollog(ts,turn,name,args,result,error) VALUES(?,?,?,?,?,?)",
+                            (time.time(), turn, name, a[:2000], (result or "")[:1000], int(bool(error))))
+
+    def prune_toollog(self, days: int = TOOLLOG_DAYS) -> None:
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM toollog WHERE ts < ?", (time.time() - days * 86400,))
+
+    def toollog_export(self, days: int = 35) -> list[dict]:
+        """The last weeks of tool calls, without location: whole entries of PRIVATE_TOOLS, LOCATION_KEYS elsewhere."""
+        out = []
+        for r in self.db.execute("SELECT ts, turn, name, args, result, error FROM toollog WHERE ts >= ? ORDER BY id",
+                                 (time.time() - days * 86400,)):
+            e = {"ts": r["ts"], "turn": r["turn"], "name": r["name"], "error": bool(r["error"])}
+            if r["name"] not in PRIVATE_TOOLS:
+                try:
+                    a = json.loads(r["args"])
+                except ValueError:
+                    a = r["args"]
+                if isinstance(a, dict):
+                    a = {k: v for k, v in a.items() if k not in LOCATION_KEYS}
+                e["args"], e["result"] = a, r["result"][:300]
+            out.append(e)
+        return out
+
     def export(self) -> dict:
         """Everything as plain data: documents by path, chat, reminders, and the bot's small state."""
         docs = {r["path"]: json.loads(r["data"]) for r in self.db.execute("SELECT path, data FROM docs ORDER BY path")}
@@ -197,20 +238,22 @@ class Store:
         alarm = [dict(r) for r in self.db.execute("SELECT fire, text, repeat, active, created, last_sent FROM alarm ORDER BY id")]
         meta = {r["key"]: r["value"] for r in self.db.execute("SELECT key, value FROM meta WHERE key LIKE 'kv:%' ORDER BY key")
                 if r["key"] not in PRIVATE_META}
-        return {"docs": docs, "chat": chat, "alarm": alarm, "meta": meta}
+        return {"docs": docs, "chat": chat, "alarm": alarm, "meta": meta, "toollog": self.toollog_export()}
 
     # ---------- chat history ----------
 
     def add_chat(self, chat_id: int, role: str, content: str) -> None:
+        content = domain.say(content) if role == "assistant" else content
         with self.lock, self.db:
             self.db.execute("INSERT INTO chat(chat_id,role,content,ts) VALUES(?,?,?,?)", (chat_id, role, content, time.time()))
 
-    def recent_chat(self, chat_id: int, limit: int = 36, chunk: int = 16, days: int = 1) -> list[dict]:
+    def recent_chat(self, chat_id: int, limit: int = 44, chunk: int = 16, days: int = 1) -> list[dict]:
         """The recent conversation, with a start that moves in jumps, not on every message.
 
         A stable start keeps the history's prompt cache valid from one message to the next: messages
         from yesterday and today (local days), and when there are more than `limit`, the oldest are
         dropped `chunk` at a time, so the window holds between limit-chunk and limit messages.
+        44 rows since the bot's own reminders are kept too (2026-12-03, about one row in six).
         """
         start = dt.datetime.combine(domain.today() - dt.timedelta(days=days), dt.time(0), domain.TZ).timestamp()
         rows = self.db.execute(

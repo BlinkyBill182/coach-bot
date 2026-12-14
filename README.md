@@ -19,11 +19,11 @@
 
 ## ממה הוא בנוי
 
-Claude עם 36 כלים, ידע אימון ותזונה עם מקורות (`.claude/skills/muscle-coach`), Python ו-SQLite, ב-Docker מאחורי Traefik, עם בדיקות ו-GitHub Actions להעלאה.
+Claude עם כלים משלו, ידע אימון ותזונה עם מקורות (`.claude/skills/muscle-coach`), Python ו-SQLite, ב-Docker מאחורי Traefik, עם בדיקות ו-GitHub Actions להעלאה.
 
 ## איך מתקינים
 
-[הוראות ההתקנה](bot/SETUP.md). בסיס חובה: טלגרם, מפתח של Claude ושרת. יומן Google, הודעות קוליות, Wolt וזמני נסיעה הם תוספות.
+[הוראות ההתקנה](bot/SETUP.md). בסיס חובה: טלגרם, מפתח של Claude ושרת. יומן Google, הודעות קוליות וזמני נסיעה הם תוספות.
 
 **יוצרים עותק פרטי עם Use this template, ולא Fork.** Fork של ריפו ציבורי הוא ציבורי.
 

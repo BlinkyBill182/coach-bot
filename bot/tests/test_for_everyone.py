@@ -121,14 +121,6 @@ def test_an_install_from_an_earlier_version_gets_the_fitted_menu(new):
     assert menu.refit(new) is True
 
 
-def test_video_is_off_until_turned_on(monkeypatch):
-    from coach import agent, video
-    monkeypatch.delenv("VIDEO_ENABLED", raising=False)
-    assert not video.enabled() and "- Videos:" not in agent.bot_rules()
-    monkeypatch.setenv("VIDEO_ENABLED", "1")
-    assert video.enabled() and "- Videos:" in agent.bot_rules()
-
-
 # ---------- what the independent review found ----------
 
 def person(tmp_path, **a):

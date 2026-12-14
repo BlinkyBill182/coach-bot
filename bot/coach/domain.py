@@ -511,7 +511,8 @@ AVOID: list[dict] = []
 # A word matches at the start of a Hebrew word, after an optional one-letter prefix (ובננה, ותפוח).
 _PREFIX = r"(?<![א-ת])[ובלהמכש]?"
 # Foods whose word needs a tighter match (תפוח, not תפוחי אדמה).
-AVOID_MATCH = {"תפוח": re.compile(_PREFIX + r"תפוח(?:ים)?(?![א-ת])(?!\s*אדמה)")}
+AVOID_MATCH = {"חלב": re.compile(_PREFIX + r"חלב(?![א-ת])"), "דג": re.compile(_PREFIX + r"דג(?:ים|י)?(?![א-ת])"),  # not חלבון, not דגנים
+               "תפוח": re.compile(_PREFIX + r"תפוח(?:ים)?(?![א-ת])(?!\s*אדמה)")}
 
 
 def _swap_dates(m):  # a date ~0.2 g protein, 18 g carbs, 73 kcal; a tablespoon of silan (20 g) ~16 g carbs, 60 kcal

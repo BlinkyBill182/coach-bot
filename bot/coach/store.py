@@ -19,9 +19,9 @@ from . import domain
 SEGMENT = re.compile(r"^[A-Za-z0-9_\-.~:@+]{1,200}$")
 # Stays on the server: never in scripts/export.py, even if you keep that export somewhere safe.
 # pending can hold a photo sent while the API had no credit; the other two are where the user is.
-PRIVATE_META = ("kv:pending", "kv:last_location", "kv:move_state")
+PRIVATE_META = ("kv:pending", "kv:last_location", "kv:move_state", "kv:menu")
 # The tool log goes to the GitHub backup without these: location tools whole, and location fields of any tool.
-PRIVATE_TOOLS = ("get_drive_time", "wolt_search")
+PRIVATE_TOOLS = ("get_drive_time", "read_menu")  # read_menu holds the restaurant's name
 LOCATION_KEYS = ("destination", "where", "location", "address", "lat", "lon", "latitude", "longitude", "place")
 TOOLLOG_DAYS = 60
 

@@ -11,7 +11,7 @@ import os
 import re
 from typing import Optional
 
-from . import domain
+from . import diet, domain
 from .store import Store
 
 OLD_EXAMPLES = {"9fbbc582eab33f3c"}  # example menus of earlier versions: they follow the targets too
@@ -96,26 +96,11 @@ def _text(meal: str, a: dict) -> str:
 
 # A workout later in the day: breakfast and lunch go back to their usual hours; build_plan then clears the workout itself.
 LATER = {"ארוחת בוקר": "08:45", "ארוחת צהריים": "12:45", "ביניים": "16:00"}
-# What someone may write about food, and the words of this bot's own menu, top-ups and on-the-go ideas it rules out.
-CONCERNS = [
-    (r"טבעונ", ("עוף", "ביצ", "יוגורט", "קוטג", "דבש", "סלמון", "טונה", "דג", "הודו", "חטיף חלבון")),
-    (r"צמחונ", ("עוף", "סלמון", "טונה", "דג", "הודו")),
-    (r"לקטוז|חלבי|מוצרי חלב|אלרגי[הת]? לחלב", ("יוגורט", "קוטג", "חטיף חלבון")),
-    (r"אגוז|בוטנ|שקד", ("אגוז", "בוטנ", "שקד", "חטיף חלבון", "גרנולה")), (r"גלוטן|צליאק|כרסת", ("שיבולת", "לחם", "גרנולה")),
-    (r"ביצ", ("ביצ",)), (r"עוף|עופות", ("עוף",)), (r"דגים|דג(?![א-ת])", ("דג", "סלמון", "טונה")), (r"אבוקדו", ("אבוקדו",)), (r"בננ", ("בננ",)),
-    (r"תמר", ("תמר",)), (r"תפוח(?!י אדמה)", ("תפוח",)), (r"דבש", ("דבש",)), (r"שיבולת", ("שיבולת",)), (r"אורז", ("אורז",)),
-    (r"תפוחי אדמה|בטטה", ("תפוחי אדמה", "בטטה")), (r"פירות יער|תותים", ("פירות יער",)), (r"סויה", ("סויה",)), (r"טחינה|שומשום", ("טחינ",)),
-]
 
 
 def avoid_words(text: Optional[str]) -> list[str]:
-    """The words to keep out of everything the bot suggests by itself, from the questionnaire's free text. It reads broadly
-    on purpose: a food left out by mistake costs a tap, one left in may be an allergy."""
-    out: list[str] = []
-    for pattern, words in CONCERNS:
-        if re.search(pattern, text or ""):
-            out += [w for w in words if w not in out]
-    return out
+    """The words to keep out of everything the bot suggests by itself, from the questionnaire's free text (diet.py)."""
+    return diet.home_words(text)
 
 
 def fit(schedule: dict, targets: dict, train_at: int = domain.MORNING_START) -> Optional[dict]:

@@ -22,7 +22,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 from telegram.request import HTTPXRequest
 
 from . import alarms, domain, eta, gcal, logs, menu, movement, onboarding, planner, reminders, stt, video, web
-from .agent import BILLING_REPLY, Coach
+from .agent import BILLING_REPLY, MENU_ASK, PHOTO_ASK, Coach
 from .gcal import Calendar
 from .store import Store
 from .tools import ToolRunner, week_summary, weekly_skip
@@ -188,20 +188,19 @@ def with_quote(msg, text: str) -> str:
     return f"[בתגובה להודעה: «{quoted[:600]}»]\n{text}" if quoted else text
 
 
-async def watched(update: Update, ctx: ContextTypes.DEFAULT_TYPE, question: str,
-                  link: Optional[str] = None, data: Optional[bytes] = None, suffix: str = ".mp4") -> tuple[str, str]:
-    """Watch a video (a link or the file): (the block Claude reads now, the shorter copy kept in the chat)."""
+async def watched(update: Update, ctx: ContextTypes.DEFAULT_TYPE, question: str, data: bytes, suffix: str = ".mp4") -> tuple[str, str]:
+    """Watch a video file: (the block Claude reads now, the shorter copy kept in the chat)."""
     status = await update.message.reply_text("🎬 צופה בסרטון…")
     try:
-        r = await (video.watch_link(link) if link else video.watch_file(data, suffix))
+        r = await video.watch_file(data, suffix)
         seen = None
-        if r.get("ok") and r.get("frames"):
+        if r.get("frames"):
             await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
             about = video.block({**r, "frames": []}, None).replace(video.END, "").strip()
             seen = await coach.describe_video(r["frames"], f"{about}\nהמשתמש כתב: {question or '(כלום)'}")
     except Exception:
         log.exception("watching a video failed")
-        r, seen = {"ok": False, "site": video.site(link or "") or "", "reason": "תקלה אצלי בעיבוד"}, None
+        r, seen = {"ok": False, "reason": "תקלה אצלי בעיבוד"}, None
     finally:
         try:
             await status.delete()
@@ -213,28 +212,24 @@ async def watched(update: Update, ctx: ContextTypes.DEFAULT_TYPE, question: str,
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
         return
+    if albums:  # "מה להזמין?" typed right after the photos belongs to them
+        typed.append(update.message.text)
+        return
     await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
     text = with_quote(update.message, update.message.text)
-    link = video.find_link(update.message.text) if video.enabled() else None
+    link = video.find_link(update.message.text)
     if link:
-        full, short = await watched(update, ctx, update.message.text, link=link)
-        await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
-        reply = await coach.respond(OWNER_ID, f"{text}\n\n{full}", f"{text}\n\n{short}")
-    else:
-        reply = await coach.respond(OWNER_ID, text, text)
-    await send(ctx, reply)
+        text += f"\n\n[קישור לסרטון מ{video.site(link)}. הבוט לא פותח קישורים כאלה: צריך לבקש את הסרטון עצמו כקובץ]"
+    await send(ctx, await coach.respond(OWNER_ID, text, text))
 
 
 async def on_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """A video file or a round video note: the same watch as a link, without the download."""
     if not is_owner(update):
         return
-    if not video.enabled():
-        await update.message.reply_text("צפייה בסרטונים היא תוספת, והיא כבויה כרגע.")
-        return
     media = update.message.video or update.message.video_note or update.message.document
     if (media.file_size or 0) > 20 * 1024 * 1024:  # the most a bot may download from Telegram
-        await update.message.reply_text("הסרטון גדול מ-20MB, וטלגרם לא נותן לבוט להוריד אותו. אפשר לשלוח לינק או קטע קצר יותר.")
+        await update.message.reply_text("הסרטון גדול מ-20MB, וטלגרם לא נותן לבוט להוריד אותו. אפשר לשלוח קטע קצר יותר.")
         return
     await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
     f = await media.get_file()
@@ -248,20 +243,69 @@ async def on_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await send(ctx, reply)
 
 
+IMAGE_TYPES, MAX_IMAGE = ("image/jpeg", "image/png", "image/webp"), 3_700_000  # what Claude takes: 5 MB after encoding
+ALBUM_WAIT = 1.5  # seconds: photos sent together arrive as separate messages
+albums: dict[str, list[Update]] = {}
+typed: list[str] = []  # what they wrote right after an album, while its photos were still arriving
+
+
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """A photo, an image sent as a file (full quality, for small print), or several together: one question for all of them."""
     if not is_owner(update):
         return
+    group = update.message.media_group_id
+    if not group:
+        await look([update], ctx)
+        return
+    albums.setdefault(group, []).append(update)
+    if len(albums[group]) == 1:  # updates are handled one by one, so waiting here would hold back the rest of the album
+        ctx.job_queue.run_once(lambda c: look_at_album(group, c), ALBUM_WAIT, job_kwargs={"misfire_grace_time": None})  # late is fine, skipped isn't
+
+
+async def look_at_album(group: str, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs as a job, where an error reaches no one: the user hears about it here."""
+    updates, words = albums.pop(group), "\n".join(typed)
+    typed.clear()
+    try:
+        await look(updates, ctx, words)
+    except Exception:
+        log.exception("an album failed")
+        await ctx.bot.send_message(OWNER_ID, "לא הצלחתי לקבל את התמונות. אפשר לשלוח אותן שוב?")
+
+
+async def look(updates: list[Update], ctx: ContextTypes.DEFAULT_TYPE, words: str = "") -> None:
     await ctx.bot.send_chat_action(OWNER_ID, ChatAction.TYPING)
-    photo = update.message.photo[-1]
-    f = await photo.get_file()
-    data = bytes(await f.download_as_bytearray())
-    caption = with_quote(update.message, update.message.caption or "מה יש בצלחת? תעריך ותרשום.")
-    content = [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(data).decode()}},
-        {"type": "text", "text": caption},
-    ]
-    reply = await coach.respond(OWNER_ID, content, f"[תמונה] {caption}")
-    await send(ctx, reply)
+    blocks, skipped = [], 0
+    for u in updates:
+        doc = u.message.document
+        if doc and (doc.mime_type not in IMAGE_TYPES or (doc.file_size or 0) > MAX_IMAGE):
+            skipped += 1
+            continue
+        f = await (doc or u.message.photo[-1]).get_file()
+        data = bytes(await f.download_as_bytearray())
+        blocks.append({"type": "image", "source": {"type": "base64", "media_type": doc.mime_type if doc else "image/jpeg",
+                                                   "data": base64.standard_b64encode(data).decode()}})
+    if skipped:
+        await ctx.bot.send_message(OWNER_ID, ("את הקובץ הזה" if skipped == 1 else f"{skipped} מהקבצים") + " אני לא מצליח לפתוח. אפשר לשלוח כתמונה רגילה, "
+                                   "ואם הכתב קטן, כמה תמונות מקרוב.")
+    if not blocks:
+        return
+    said = words or next((u.message.caption for u in updates if u.message.caption), None)
+    asked_for_menu = time.time() - float(store.get_meta("order_asked") or 0) < 1800  # /order, until a menu is read
+    caption = with_quote(updates[0].message, said or (MENU_ASK if asked_for_menu else PHOTO_ASK))
+    tag = "[תמונה]" if len(blocks) == 1 else f"[{len(blocks)} תמונות]"
+    await send(ctx, await coach.respond(OWNER_ID, [*blocks, {"type": "text", "text": caption}], f"{tag} {said or (MENU_ASK if asked_for_menu else '')}".strip()))
+
+
+async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update):
+        return
+    store.set_meta("order_asked", str(time.time()))
+    await update.message.reply_text(domain.say(
+        "[[שלח|שלחי]] לי את התפריט, ואציע שלוש מנות לפי מה שנשאר לך היום.\n\n"
+        "• במסעדה: תמונה של התפריט.\n"
+        "• באפליקציית משלוחים: צילום מסך של המנות.\n\n"
+        "אפשר כמה תמונות ביחד."))
 
 
 async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -764,6 +808,7 @@ def weekly_answer(yes: bool, ds: str) -> str:
 
 async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([BotCommand("today", "מצב היום"), BotCommand("plan", "התוכנית למחר"),
+                                   BotCommand("order", "מה להזמין? לפי תפריט שמצלמים"),
                                    BotCommand("app", "המעקב"), BotCommand("onboarding", "שאלון פתיחה")])
     if WEB_URL and OWNER_ID:
         await app.bot.set_chat_menu_button(OWNER_ID, MenuButtonWebApp("מעקב", WebAppInfo(url=WEB_URL)))
@@ -801,11 +846,12 @@ def main() -> None:
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("plan", cmd_plan))
     app.add_handler(CommandHandler("app", cmd_app))
+    app.add_handler(CommandHandler("order", cmd_order))
     app.add_handler(CommandHandler("onboarding", cmd_onboarding))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.LOCATION & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE),
                                    on_location))
-    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))

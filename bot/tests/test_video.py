@@ -17,15 +17,6 @@ def test_find_link_only_video_sites():
     assert video.find_link("") is None
 
 
-def test_why_failed_in_words():
-    assert "יוטיוב" in video.why_failed("ERROR: Sign in to confirm you're not a bot", "יוטיוב")
-    assert video.why_failed("ERROR: Instagram sent an empty media response", "אינסטגרם") == \
-        "הרשת לא נותנת להוריד אותו בלי התחברות"
-    assert video.why_failed("[download] x does not pass filter (duration<=?600), skipping") == "הסרטון ארוך מ-10 דקות"
-    assert video.why_failed("ERROR: There is no video in this post") == "לא מצאתי סרטון בלינק"
-    assert video.why_failed("ERROR: something new") == "ההורדה נכשלה"
-
-
 def test_frame_count_bounds():
     assert video.frame_count(5) == 4 and video.frame_count(30) == 10 and video.frame_count(600) == 12
 
@@ -70,27 +61,15 @@ def test_watch_file_without_sound(tmp_path, monkeypatch):
     assert r["note"] == "אין בסרטון פס קול" and r["transcript"] == "" and len(r["frames"]) == 4
 
 
-def test_watch_link_download_failure(monkeypatch):
-    async def run(args, timeout):
-        assert "-generic" in args[args.index("--use-extractors") + 1]  # never the catch-all page reader
-        return 1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot"
-    monkeypatch.setattr(video, "_run", run)
-    r = asyncio.run(video.watch_link("https://www.youtube.com/shorts/x"))
-    assert r == {"ok": False, "site": "יוטיוב", "reason": "יוטיוב חוסם הורדות מהשרת של הבוט"}
-    assert video.block(r, None) == "[ניסיתי לצפות בסרטון מיוטיוב ולא הצלחתי: יוטיוב חוסם הורדות מהשרת של הבוט]"
-
-
 def test_block_and_its_short_copy():
-    r = {"ok": True, "site": "אינסטגרם", "author": "chef", "duration": 75.4, "caption": "Video by chef",
-         "transcript": "א" * 5000, "note": "", "frames": [(1, b"x")]}
-    full = video.block({**r, "caption": video._caption({"title": "Video by chef", "description": "קציצות עוף"})}, "קציצות במחבת")
-    assert full.splitlines()[0] == "[סרטון מאינסטגרם · chef · 1:15]"
-    assert "כיתוב: קציצות עוף" in full and "Video by" not in full and "מה רואים: קציצות במחבת" in full
+    r = {"ok": True, "duration": 75.4, "transcript": "א" * 5000, "note": "", "frames": [(1, b"x")]}
+    full = video.block(r, "קציצות במחבת")
+    assert full.splitlines()[0] == "[סרטון מהטלפון · 1:15]" and "מה רואים: קציצות במחבת" in full
     assert full.endswith(video.END)
     short = video.block(r, "ת" * 4000, short=True)
     assert len(short) < 3800 and short.endswith(video.END)
     assert "(לא הצלחתי לתאר את התמונה)" in video.block(r, None)
-    assert video.block({"ok": False, "site": "", "reason": "תקלה"}, None) == "[ניסיתי לצפות בסרטון ששלחת ולא הצלחתי: תקלה]"
+    assert video.block({"ok": False, "reason": "תקלה"}, None) == "[ניסיתי לצפות בסרטון ששלחת ולא הצלחתי: תקלה]"
 
 
 def test_describe_video_one_separate_look(store, monkeypatch):
@@ -112,11 +91,6 @@ def test_describe_video_one_separate_look(store, monkeypatch):
     assert blocks[0]["text"] == "פריים 0:00" and blocks[2]["text"] == "פריים 1:05" and blocks[-1]["text"] == "כיתוב: קציצות"
 
 
-@pytest.fixture(autouse=True)
-def on(monkeypatch):
-    monkeypatch.setenv("VIDEO_ENABLED", "1")
-
-
 @pytest.fixture
 def bot(store, monkeypatch, tmp_path):
     import importlib
@@ -131,53 +105,143 @@ def bot(store, monkeypatch, tmp_path):
     return b
 
 
-def test_link_in_a_message_is_watched_first(bot, monkeypatch):
-    sent, asked, deleted = [], [], []
-
-    async def watch_link(url):
-        return {"ok": True, "site": "טיקטוק", "author": "a", "duration": 30, "caption": "חביתה",
-                "transcript": "שלוש ביצים", "note": "", "frames": [(1.5, b"j")]}
-
-    async def describe(frames, about):
-        assert "שלוש ביצים" in about and "המשתמש כתב: כמה חלבון? https://www.tiktok.com/@a/video/1" in about
-        return "מחבת עם חביתה"
+def phone(bot, monkeypatch):
+    """The bot with a scripted coach: (what Claude was asked, what the user got)."""
+    asked, sent = [], []
 
     async def respond(chat, content, history):
         asked.append((content, history))
-        return "כ-18 גרם חלבון."
-
-    async def reply_text(text, **k):
-        async def delete():
-            deleted.append(text)
-        return NS(delete=delete)
-
-    async def action(*a, **k):
-        pass
+        return "תשובה"
 
     async def send(ctx, text, **k):
         sent.append(text)
-    monkeypatch.setattr(bot.video, "watch_link", watch_link)
-    monkeypatch.setattr(bot.coach, "describe_video", describe)
     monkeypatch.setattr(bot.coach, "respond", respond)
     monkeypatch.setattr(bot, "send", send)
-    msg = NS(text="כמה חלבון? https://www.tiktok.com/@a/video/1", reply_to_message=None, reply_text=reply_text)
-    upd = NS(effective_user=NS(id=42), message=msg)
-    ctx = NS(bot=NS(send_chat_action=action))
-    asyncio.run(bot.on_text(upd, ctx))
+    return asked, sent
+
+
+async def quiet(*a, **k):
+    pass
+
+
+def test_a_social_link_is_not_opened(bot, monkeypatch):
+    asked, sent = phone(bot, monkeypatch)
+    msg = NS(text="כמה חלבון? https://www.tiktok.com/@a/video/1", reply_to_message=None)
+    asyncio.run(bot.on_text(NS(effective_user=NS(id=42), message=msg), NS(bot=NS(send_chat_action=quiet))))
+    assert asked[0][0].startswith(msg.text) and "קישור לסרטון מטיקטוק" in asked[0][0] and "כקובץ" in asked[0][0]
+    assert not hasattr(video, "download") and sent == ["תשובה"]
+
+
+def photo(data=b"\xff\xd8a", caption=None, group=None, doc=None):
+    async def get_file():
+        async def download_as_bytearray():
+            return bytearray(data)
+        return NS(download_as_bytearray=download_as_bytearray)
+    said = []
+
+    async def reply_text(text, **k):
+        said.append(text)
+    d = NS(get_file=get_file, **doc) if doc else None
+    return NS(effective_user=NS(id=42), said=said, message=NS(photo=[NS(get_file=get_file)], document=d, caption=caption, media_group_id=group,
+                                                              reply_to_message=None, reply_text=reply_text))
+
+
+def test_an_album_is_one_question(bot, monkeypatch):
+    asked, sent = phone(bot, monkeypatch)
+    jobs = []
+    ctx = NS(bot=NS(send_chat_action=quiet), job_queue=NS(run_once=lambda fn, when, **k: jobs.append(fn)))
+
+    async def go():
+        for i in range(3):
+            await bot.on_photo(photo(caption="מה להזמין?" if i == 0 else None, group="g"), ctx)
+        assert len(jobs) == 1 and not asked
+        await jobs[0](ctx)
+    asyncio.run(go())
     content, history = asked[0]
-    assert content.startswith(msg.text) and "תמלול: שלוש ביצים" in content and "מה רואים: מחבת עם חביתה" in content
-    assert "[סרטון מטיקטוק · a · 0:30]" in history
-    assert deleted == ["🎬 צופה בסרטון…"] and sent == ["כ-18 גרם חלבון."]
+    assert [b["type"] for b in content] == ["image"] * 3 + ["text"] and content[-1]["text"] == "מה להזמין?"
+    assert history == "[3 תמונות] מה להזמין?" and bot.albums == {} and len(sent) == 1
 
 
-def test_author_skips_facebook_ids(tmp_path, monkeypatch):
-    async def download(url, folder):
-        (folder / "v.mp4").write_bytes(b"x")
-        return folder / "v.mp4", {"channel": "pfbid05CSc486JUGbvs7egRaVbEPGKMJsHRDPkN5TR1r2WzQh794q",
-                                  "uploader": "Asif Nawab Butt", "description": "x"}, ""
+def test_a_photo_with_no_words_may_be_a_menu(bot, monkeypatch):
+    from coach import agent
+    asked, sent = phone(bot, monkeypatch)
+    ctx = NS(bot=NS(send_chat_action=quiet))
+    asyncio.run(bot.on_photo(photo(), ctx))
+    assert asked[-1][0][-1]["text"] == agent.PHOTO_ASK and "תפריט" in agent.PHOTO_ASK and asked[-1][1] == "[תמונה]"
 
-    async def analyze(path, folder):
-        return {"duration": 3.0, "frames": [], "transcript": "", "note": ""}
-    monkeypatch.setattr(video, "download", download)
-    monkeypatch.setattr(video, "analyze", analyze)
-    assert asyncio.run(video.watch_link("https://www.facebook.com/watch/?v=1"))["author"] == "Asif Nawab Butt"
+    async def reply_text(text, **k):
+        sent.append(text)
+    asyncio.run(bot.cmd_order(NS(effective_user=NS(id=42), message=NS(reply_text=reply_text)), ctx))
+    assert "שלוש מנות" in sent[-1] and "[[" not in sent[-1]
+    asyncio.run(bot.on_photo(photo(), ctx))
+    assert asked[-1][0][-1]["text"] == agent.MENU_ASK
+    from coach import order
+    order.read(bot.store, {"dishes": [{"name": "מרק", "protein": 9, "fat": 4, "carbs": 20}]})
+    asyncio.run(bot.on_photo(photo(), ctx))  # the menu was read: the next photo is a photo again
+    assert asked[-1][0][-1]["text"] == agent.PHOTO_ASK
+
+
+def test_an_image_sent_as_a_file(bot, monkeypatch):
+    asked, _ = phone(bot, monkeypatch)
+    told = []
+
+    async def send_message(chat, text, **k):
+        told.append(text)
+    ctx = NS(bot=NS(send_chat_action=quiet, send_message=send_message))
+    good = {"mime_type": "image/png", "file_size": 900_000}
+    asyncio.run(bot.on_photo(photo(doc=good), ctx))
+    assert asked[0][0][0]["source"]["media_type"] == "image/png" and not told
+    for doc in ({"mime_type": "image/heic", "file_size": 900_000}, {"mime_type": "image/png", "file_size": 9_000_000}):
+        asyncio.run(bot.on_photo(photo(doc=doc), ctx))
+        assert len(asked) == 1 and "תמונה רגילה" in told[-1]
+    asyncio.run(bot.look([photo(doc=good), photo(doc={"mime_type": "image/heic", "file_size": 1})], ctx))  # the good one still counts
+    assert len(asked) == 2 and len(asked[1][0]) == 2
+
+
+def test_an_album_that_fails_is_not_silent(bot, monkeypatch):
+    phone(bot, monkeypatch)
+    told = []
+
+    async def send_message(chat, text, **k):
+        told.append(text)
+
+    async def broken():
+        raise RuntimeError("telegram is down")
+    u = photo(group="g")
+    u.message.photo[-1].get_file = broken
+    bot.albums["g"] = [u]
+    asyncio.run(bot.look_at_album("g", NS(bot=NS(send_chat_action=quiet, send_message=send_message))))
+    assert told == ["לא הצלחתי לקבל את התמונות. אפשר לשלוח אותן שוב?"] and bot.albums == {}
+
+
+def test_words_typed_right_after_an_album_belong_to_it(bot, monkeypatch):
+    asked, sent = phone(bot, monkeypatch)
+    jobs = []
+    ctx = NS(bot=NS(send_chat_action=quiet), job_queue=NS(run_once=lambda fn, when, **k: jobs.append((fn, k))))
+
+    async def go():
+        await bot.on_photo(photo(group="g"), ctx)
+        await bot.on_text(NS(effective_user=NS(id=42), message=NS(text="מה להזמין?", reply_to_message=None)), ctx)
+        assert not asked and jobs[0][1]["job_kwargs"] == {"misfire_grace_time": None}
+        await jobs[0][0](ctx)
+    asyncio.run(go())
+    assert len(asked) == 1 and asked[0][0][-1]["text"] == "מה להזמין?" and bot.typed == []
+
+
+def test_one_answer_at_a_time(store, monkeypatch):
+    from coach import agent
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    c, running, most = agent.Coach(store, None), [0], [0]
+
+    async def slow(*a):
+        running[0] += 1
+        most[0] = max(most[0], running[0])
+        await asyncio.sleep(0.01)
+        running[0] -= 1
+        return "x"
+    monkeypatch.setattr(c, "_respond", slow)
+
+    async def go():
+        await asyncio.gather(*(c.respond(1, "a", "a") for _ in range(3)))
+    asyncio.run(go())
+    assert most == [1]

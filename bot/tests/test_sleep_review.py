@@ -127,7 +127,7 @@ def test_every_tool_call_is_logged_and_the_export_leaves_out_location(store, tmp
     out = {e["name"]: e for e in store.export()["toollog"]}
     assert out["web_search"]["args"] == {"query": "creatine timing"}
     assert "args" not in out["get_drive_time"] and "result" not in out["get_drive_time"]
-    store.add_toollog("x", "wolt_menu", {"slug": "a", "where": "בית"}, "{}", False)
+    store.add_toollog("x", "get_exercise_history", {"slug": "a", "where": "בית"}, "{}", False)
     assert store.export()["toollog"][-1]["args"] == {"slug": "a"}  # location fields of any tool
     store.db.execute("UPDATE toollog SET ts = ts - 61 * 86400")
     store.prune_toollog()

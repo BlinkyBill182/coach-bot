@@ -2,7 +2,7 @@
 import json
 import os
 
-from coach import agent, domain, personal, tools, wolt
+from coach import agent, domain, personal, tools
 
 STARTER = os.path.join(os.path.dirname(__file__), "..", "starter")
 
@@ -35,21 +35,27 @@ def test_a_fresh_install_still_opens_the_questionnaire(tmp_path):
 
 
 def test_addons_are_off_by_default(monkeypatch):
-    monkeypatch.delenv("WOLT_ENABLED", raising=False)
     monkeypatch.delenv("ETA_KEY", raising=False)
     names = {t["name"] for t in tools.enabled_tools()}
-    assert not names & {"wolt_search", "wolt_menu", "get_drive_time"}
-    assert "- Wolt:" not in agent.bot_rules() and "Drive times come from Waze" not in agent.bot_rules()
+    assert "get_drive_time" not in names
+    assert "Drive times come from Waze" not in agent.bot_rules()
 
 
 def test_addons_turn_on(monkeypatch):
-    monkeypatch.setenv("WOLT_ENABLED", "1")
     monkeypatch.setenv("ETA_KEY", "k")
     names = {t["name"] for t in tools.enabled_tools()}
-    assert {"wolt_search", "wolt_menu", "get_drive_time"} <= names
-    assert "- Wolt:" in agent.bot_rules()
+    assert "get_drive_time" in names
+    assert "Drive times come from Waze" in agent.bot_rules()
 
 
 def test_personal_defaults_name_no_one():
-    assert personal.GYM_NAME and personal.HOME_ADDRESS == "" and personal.FOOD_AVOID_WORDS == []
-    assert wolt.NOT_WANTED is None
+    assert personal.GYM_NAME
+
+
+def test_nothing_is_fetched_from_where_it_is_not_allowed():
+    """The terms of Wolt (12.3, 13.6) and Instagram forbid automatic access, so the code that did it is gone, not only off."""
+    import pathlib
+    root = pathlib.Path(tools.__file__).parents[2]
+    files = [p for p in root.rglob("*") if p.is_file() and not {".git", "tests", ".pytest_cache"} & set(p.parts) and p.suffix in (".py", ".md", ".yaml", ".example", "", ".html", ".sh")]
+    text = "".join(p.read_text(encoding="utf-8", errors="ignore").lower() for p in files)
+    assert not [w for w in ("wolt", "yt-dlp", "yt_dlp", "video_enabled") if w in text]

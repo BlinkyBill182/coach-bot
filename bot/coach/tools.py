@@ -10,8 +10,7 @@ import time
 import uuid
 from typing import Any, Awaitable, Callable, Optional
 
-from .personal import HOME_ADDRESS
-from . import alarms, domain, eta, knowledge, menu, movement, planner, wolt
+from . import alarms, diet, domain, eta, knowledge, menu, movement, order, planner
 from .gcal import Calendar
 from .store import Store
 
@@ -102,11 +101,13 @@ TOOLS: list[dict] = [
                                "p": {"type": "number"}, "f": {"type": "number"}, "c": {"type": "number"}, "k": {"type": "number"}},
                                ["t", "n", "kind"])},
                            "confirm": {"type": "boolean"}}, ["day_type", "confirm"])},
-    {"name": "wolt_search", "description": "Restaurants on Wolt that deliver now, best rated first (the rating weighted by how many people rated it), only places rated 8.5+ when there are enough. Places whose main thing is dessert or drinks, or a food on the user's hidden list, are left out unless the query asks for it. where: an address or place in Israel; omit to use the user's last shared location (or their home if none). query: the kind of food in one word (e.g. 'סושי', 'פוקי', 'עוף', 'גריל', 'סלט'); places where it is the specialty come first. Returns name, slug, delivery minutes, rating, ratings (how many), price level, specialty (the place's kinds of food, main first), signature (dishes Wolt shows for the place), link.",
-     "input_schema": _obj({"where": {"type": "string"}, "query": {"type": "string"},
-                           "max_minutes": {"type": "integer", "minimum": 10, "maximum": 120}}, [])},
-    {"name": "wolt_menu", "description": "The menu of one Wolt restaurant (slug from wolt_search): dishes by category with price and description. Categories with main=true are the place's own thing (they hold its signature dishes) and come first; dishes with signature=true are the ones the place is known for. Drinks, desserts and the foods on the user's hidden list are already left out.",
-     "input_schema": _obj({"slug": {"type": "string"}}, ["slug"])},
+    {"name": "read_menu", "description": "The user photographed a menu (a restaurant's, or a screenshot from a delivery app) and wants to know what to order. Pass the main dishes you can read in the photos, up to 40, each with the name exactly as printed, in the menu's own language, the price as printed, the ingredients printed under it, and your estimate of protein, fat and carbs for the whole dish as it is served (sauce, oil, side and bread included). Leave out drinks, desserts and anything you can't read for sure. The server works out which dishes fit the meal they are ordering and what is left today, and leaves out what they avoid: answer from its 'best' list. Nothing is logged.",
+     "input_schema": _obj({"place": {"type": "string", "description": "The restaurant's name, if it is in the photo."},
+                           "dishes": {"type": "array", "minItems": 1, "maxItems": order.MAX_DISHES, "items": _obj({
+                               "name": {"type": "string"}, "price": {"type": "string"}, "about": {"type": "string"},
+                               "not_for_them": {"type": "string", "description": "Only when the dish has, or is usually made with, a food they avoid, are allergic to or don't eat by their diet, also when the menu doesn't say so (pad thai has peanuts, pesto has nuts, schnitzel has gluten and egg). In a few words, what it is. Never because a dish is fried, heavy or not a good fit: the server ranks that."},
+                               "protein": {"type": "number"}, "fat": {"type": "number"}, "carbs": {"type": "number"}}, ["name", "protein", "fat", "carbs"])},
+                           "more_of_the_same_menu": {"type": "boolean", "description": "True when these photos continue the menu that is already open in the context message."}}, ["dishes"])},
     {"name": "find_recipes", "description": "The user's saved recipe book, best fit first. For each recipe: macros per serving, how many servings fit the meal (the server computes it: halves from 0.5 to 3), that portion's macros and what the meal still lacks after it, time, tags, ingredients, their rating and note. meal: a planned meal's name (e.g. 'ארוחת ערב') to fit that meal; omit to fit everything left on that date. query: a word to match in the name, tags or ingredients (e.g. 'עוף', 'סלמון', 'מהיר'). Steps are not included: read them with get_recipe once they pick one.",
      "input_schema": _obj({"date": DATE, "meal": {"type": "string"}, "query": {"type": "string"},
                            "max_minutes": {"type": "integer", "minimum": 1}}, ["date"])},
@@ -179,8 +180,6 @@ def enabled_tools(calendar: bool = True) -> list[dict]:
     topics = knowledge.topics()
     if not topics:
         off.add("read_reference")
-    if not wolt.enabled():
-        off |= {"wolt_search", "wolt_menu"}
     if not eta.enabled():
         off |= {"get_drive_time"}
     return [t if t["name"] != "read_reference" else {**t, "input_schema": _obj({"topic": {"type": "string", "enum": topics}}, ["topic"])}
@@ -377,29 +376,8 @@ class ToolRunner:
         await asyncio.to_thread(self.cal.delete_event, g["id"])
         return {"deleted": True, "date": a["date"], "was": g["start"].strftime("%H:%M")}
 
-    async def t_wolt_search(self, a):
-        where = (a.get("where") or "").strip()
-        src = None
-        if where:
-            g = await wolt.geocode(where)
-            if g is None:
-                raise ValueError(f"couldn't find {where!r} on the map; ask the user for a street and city")
-            lat, lon, src = g
-        else:
-            last = json.loads(self.store.get_meta("last_location") or "{}")
-            if last and time.time() - last.get("ts", 0) < 3 * 3600:
-                lat, lon, src = last["lat"], last["lon"], "The user's shared location"
-            else:
-                g = await wolt.geocode(HOME_ADDRESS) if HOME_ADDRESS else None
-                if g is None:
-                    raise ValueError("no recent shared location and no home address; ask the user to share a location or name a place")
-                lat, lon, _ = g
-                src = "home (no recent shared location; ask the user to share their location if they are elsewhere)"
-        venues = await wolt.search(lat, lon, a.get("query") or "", int(a.get("max_minutes") or 0))
-        return {"from": src, "venues": venues, "note": "Wolt data; only recommend, never order"}
-
-    async def t_wolt_menu(self, a):
-        return await wolt.menu(a["slug"].strip())
+    async def t_read_menu(self, a):
+        return order.read(self.store, a)
 
     # ---------- recipes ----------
 
@@ -882,6 +860,8 @@ class ToolRunner:
             if len(word) < 2 or (until and not domain.DATE_RE.match(until)):
                 raise ValueError("each item needs a word of two letters or more, and until as YYYY-MM-DD")
             items.append({"word": word, "until": until, "why": str(x.get("why") or "")[:60]})
+            # "חלב" or "גלוטן" is no word of the bot's own menu: the foods that hold it are
+            items += [{"word": w, "until": until, "why": word} for w in diet.home_words(word) if w not in {i["word"] for i in items}]
         self.store.set("config/avoid", {"items": items})
         resized = menu.refit(self.store)
         in_menu = sorted({x["n"] for rows in self.store.schedule().values() for x in rows

@@ -5,6 +5,7 @@ The starter plan was written for one body. Someone with a lower target got meals
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -118,9 +119,9 @@ def fit(schedule: dict, targets: dict, train_at: int = domain.MORNING_START) -> 
                 if meal == "shake" and not size[meal]["scoop"]:
                     continue
                 p, f, c, k = _sum({meal: size[meal]})
-                x.update(d=_text(meal, size[meal]), p=round(p, 1), f=round(f, 1), c=round(c, 1), k=round(k))
+                x.update(d=domain.powder(_text(meal, size[meal]), ""), p=round(p, 1), f=round(f, 1), c=round(c, 1), k=round(k))
                 if domain.has_avoided(x["d"], ""):
-                    x["d"] = f"משהו שמתאים לך, בערך {round(k / 10) * 10} קק״ל ו-{round(p)} ג׳ חלבון"
+                    x["d"] = _open_meal(k, p)
                 if typ == "train" and train_at >= 11 * 60:
                     x["t"] = LATER.get(x["n"], x["t"])
             day.append(x)
@@ -144,6 +145,48 @@ def refit(store: Store) -> bool:
     store.set("config/schedule", new)
     store.set_meta("menu_fit", json.dumps(new, sort_keys=True))
     return True
+
+
+def clear_avoided(store: Store) -> list[str]:
+    """The plans already written for today and the coming days keep the meals as they were that evening. A food they can't eat
+    leaves those too: on 14.12 the bot said "no dairy" and still listed a yogurt for 22:00. Returns the meals it changed.
+    Call after refit(), which loads the foods to avoid."""
+    now, changed = domain.now(), []
+    template = store.schedule()
+    for i in range(8):
+        ds = (now.date() + dt.timedelta(days=i)).isoformat()
+        if not (store.data(f"log/{ds}") or {}).get("plan"):
+            continue
+        d = store.day(ds)
+        logged, hit = domain.logged_plan_names(d), False
+        usual = {x["n"]: x for x in template[d["type"]] if x.get("kind") == "meal"}
+        for x in d["plan"]:
+            if x.get("kind") == "meal" and domain.powder(x.get("d") or "", ds) != (x.get("d") or "") and (i or (domain.minutes(x["t"]) or 0) > now.hour * 60 + now.minute):
+                x["d"], hit = domain.powder(x["d"], ds), True
+                if x.get("base"):
+                    x["base"]["d"] = domain.powder(x["base"].get("d") or "", ds)
+                changed.append(f"{ds} {x['t']} {x['n']}")
+            if (x.get("kind") != "meal" or "p" not in x or x["n"] not in usual or not domain.has_avoided(x.get("d") or "", ds)
+                    or i == 0 and ((domain.minutes(x["t"]) or 0) <= now.hour * 60 + now.minute or x["n"] in logged)):
+                continue
+            domain.restore(x)
+            new = usual[x["n"]]
+            if domain.has_avoided(new.get("d") or "", ds):  # their own menu, approved with it: the amounts stay, the food is open
+                x["d"] = _open_meal(domain.kcal(x), x["p"])
+            else:
+                for k in ("d", "p", "f", "c", "k"):
+                    x.pop(k, None)
+                    if k in new:
+                        x[k] = new[k]
+            hit = True
+            changed.append(f"{ds} {x['t']} {x['n']}")
+        if hit:
+            store.save_day(d)
+    return changed
+
+
+def _open_meal(k: float, p: float) -> str:
+    return f"משהו שמתאים לך, בערך {round(k / 10) * 10} קק״ל ו-{round(p)} ג׳ חלבון"
 
 
 def is_example(store: Store) -> bool:

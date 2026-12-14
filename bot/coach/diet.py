@@ -52,10 +52,10 @@ _PLANT = r"צמחי|טבעוני|vegan|veggie|vegetarian|beyond|impossible|plant
 # What someone writes -> what it rules out on a menu, and the words it rules out in the bot's own menu, top-ups and ideas.
 SAID = [
     (r"טבעונ|\bvegan", (*MEAT, "fish", "seafood", "dairy", "egg", "honey"),
-     ("עוף", "ביצ", "יוגורט", "קוטג", "דבש", "סלמון", "טונה", "דג", "הודו", "חטיף חלבון")),
+     ("עוף", "ביצ", "יוגורט", "קוטג", "דבש", "סלמון", "טונה", "דג", "הודו", "חטיף חלבון", "מי גבינה")),
     (rf"צמחונ|vegetarian|{_W}בשר{_E}(?! אדום| בקר| חזיר)|(?<!red )\bmeat", MEAT, ("עוף", "הודו")),
     (r"צמחונ|vegetarian", ("fish", "seafood"), ("סלמון", "טונה", "דג")),
-    (rf"לקטוז|{_W}חלב{_E}|חלבי(?:ם|ת)?{_E}|\bmilk|dairy|lactose", ("dairy",), ("יוגורט", "קוטג", "חטיף חלבון")),
+    (rf"לקטוז|{_W}חלב{_E}|חלבי(?:ם|ת)?{_E}|\bmilk|dairy|lactose", ("dairy",), ("יוגורט", "קוטג", "חטיף חלבון", "מי גבינה")),
     (r"גבינ|cheese", ("cheese",), ("קוטג",)),
     (rf"אגוז|בוטנ|בוטן|שקד|קשיו|פיסטוק|{_W}לוז{_E}|פקאן|\bnuts?\b|peanut|almond|cashew|pistachio|walnut|hazelnut|pecan", ("nuts",),
      ("אגוז", "בוטנ", "שקד", "חטיף חלבון", "גרנולה")),

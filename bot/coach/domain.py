@@ -559,10 +559,22 @@ def has_avoided(text: str, ds: str) -> bool:
                for w in avoided_words(ds))
 
 
+WHEY = "מי גבינה"  # in the list of whoever avoids milk (diet.py): most protein powders are whey, which is milk
+
+
+def powder(text: str, ds: str) -> str:
+    """For someone without milk a protein scoop is a plant one, everywhere the bot writes it."""
+    if WHEY not in avoided_words(ds):
+        return text
+    return re.sub(r"(סקופ(?:ים של)? חלבון)(?! צמחי)", r"\1 צמחי", text or "")
+
+
 def avoid_swap(x: dict, words: list[str]) -> dict:
     """A template meal without the avoided foods that have a known swap (3 dates → 3 tablespoons of silan)."""
     if "p" not in x:
         return x
+    if WHEY in words and x.get("d"):
+        x["d"] = re.sub(r"(סקופ(?:ים של)? חלבון)(?! צמחי)", r"\1 צמחי", x["d"])
     for w in words:
         for pat, fn in AVOID_SWAPS.get(w, []):
             for _ in range(3):
@@ -864,10 +876,11 @@ def rebalance(day: dict, plan: list[dict], now_min: int, kcal_tol: int = 150, p_
     scoop_to = next((x for x in future if "p" in x and SCOOP[0] not in x.get("d", "") and "חלבון" not in x.get("d", "")), None)
     if gap_p > p_tol and scoop_to is not None:
         x = scoop_to
-        _add(x, *SCOOP)
+        scoop = powder(SCOOP[0], day.get("date") or "")
+        _add(x, scoop, *SCOOP[1:])
         gap_k -= SCOOP[4]
         gap_p -= SCOOP[1]
-        changes.append(f"{x['t']} {x['n']}: הוספתי {SCOOP[0]} (חסר חלבון)")
+        changes.append(f"{x['t']} {x['n']}: הוספתי {scoop} (חסר חלבון)")
     late = any(x.get("late") for x in plan)  # a squeezed day: protein first, at most one top-up (no chasing the target)
     if goal() == "lose":
         kcal_tol = 300  # someone losing weight isn't pushed to fill a small gap
@@ -1356,7 +1369,8 @@ def away_windows(events: list[dict], d: dt.date, travel: Optional[dict] = None, 
 
 def pick_portable(p: float, k: float, ds: str = "") -> tuple:
     opts = [o for o in PORTABLE if not has_avoided(o[0], ds)] or [("משהו קל לקחת שמתאים לך", 20.0, 8.0, 35.0, 290)]
-    return min(opts, key=lambda o: abs(o[4] - k) / 100 + abs(o[1] - p) / 8)
+    best = min(opts, key=lambda o: abs(o[4] - k) / 100 + abs(o[1] - p) / 8)
+    return (powder(best[0], ds), *best[1:])
 
 
 def buy_text(kcal_: float, location: str, ds: str = "") -> str:

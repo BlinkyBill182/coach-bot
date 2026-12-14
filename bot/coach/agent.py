@@ -249,6 +249,8 @@ def context_message(store: Store, now: Optional[dt.datetime] = None) -> str:
     if domain.PERSON.get("sex"):
         lines.append("Address the user in Hebrew as a " + ("woman, in feminine forms only (את, תכתבי, רוצה, מתאמנת)." if domain.PERSON["sex"] == "f"
                      else "man, in masculine forms (אתה, תכתוב, רוצה, מתאמן)."))
+    if domain.WHEY in domain.avoided_words(ds):
+        lines.append("They avoid milk: whey and casein powders are milk, so every protein scoop you suggest is plant protein (חלבון צמחי), and say so.")
     if order.opened(store):
         lines.append(order.context_line(store))
     for w in waiting(store):

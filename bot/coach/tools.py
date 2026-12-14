@@ -864,10 +864,12 @@ class ToolRunner:
             items += [{"word": w, "until": until, "why": word} for w in diet.home_words(word) if w not in {i["word"] for i in items}]
         self.store.set("config/avoid", {"items": items})
         resized = menu.refit(self.store)
+        written = menu.clear_avoided(self.store)
+        changes = self.rebalance(domain.today().isoformat()) if written else []
         in_menu = sorted({x["n"] for rows in self.store.schedule().values() for x in rows
                           if x.get("kind") == "meal" and domain.has_avoided(x.get("d", ""), "")})
         self.changed = True
-        return {"saved": items, "example_menu_updated": resized, "approved_menu_still_has_them_in": in_menu}
+        return {"saved": items, "planned_meals_changed": written, "plan_changes": changes, "example_menu_updated": resized, "approved_menu_still_has_them_in": in_menu}
 
     async def t_update_exercise_plan(self, a):
         day = int(a["program_day"])

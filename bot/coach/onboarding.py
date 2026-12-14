@@ -331,6 +331,7 @@ def finish(store: Store, apply_targets: bool, chat_id: int) -> str:
     a = {**a, "date": domain.today().isoformat()}
     store.set(DOC, {"status": "done", "draft": {}, "answers": a, "estimate": est})
     store.program()  # their sex and goal count from this message on
+    menu.clear_avoided(store)
     notes = [n for n in store.profile_notes() if n.get("source") != "onboarding"]
     notes += [{"text": t, "date": a["date"], "source": "onboarding"} for t in _facts(a)]
     store.set_profile_notes(notes)

@@ -274,3 +274,60 @@ def test_an_answer_from_an_earlier_version_is_read_again(tmp_path):
     assert [x["word"] for x in s.data("config/avoid")["items"]][0] == "כוסבר"
     s.set("config/avoid", {"items": []})  # later they ask for the yogurt back
     assert onboarding.learn_avoid(s) == [] and s.data("config/avoid") == {"items": []}
+
+
+def test_a_food_they_stop_eating_leaves_the_plans_already_written(tmp_path, monkeypatch):
+    """14.12: "no dairy", and a yogurt still planned for 22:00, because that evening's plan was already written."""
+    from coach.tools import ToolRunner
+    s = person(tmp_path)
+    now = dt.datetime.combine(domain.today(), dt.time(18, 0), tzinfo=domain.TZ)
+    monkeypatch.setattr(domain, "now", lambda: now)
+    today, tomorrow = now.date().isoformat(), (now.date() + dt.timedelta(days=1)).isoformat()
+    r = ToolRunner(s, None)
+    asyncio.run(r.run("add_meals", {"date": today, "items": [{"name": "סלט", "protein": 10, "fat": 5, "carbs": 10}]}))
+    for ds in (today, tomorrow):
+        d = s.day(ds)
+        d["plan"] = [dict(x) for x in domain.day_plan(s.schedule(), d)]
+        s.save_day(d)
+    text = lambda ds: " | ".join(f"{x['t']} {x.get('d', '')}" for x in s.day(ds)["plan"])
+    assert "יוגורט" in text(today) and "יוגורט" in text(tomorrow)
+    kcal = sum(domain.kcal(x) for x in s.day(tomorrow)["plan"] if "p" in x)
+    out, err = asyncio.run(r.run("set_avoid", {"items": [{"word": "חלב"}]}))
+    assert not err and len(json.loads(out)["planned_meals_changed"]) >= 2
+    assert "יוגורט" not in text(today) and "יוגורט" not in text(tomorrow) and "משהו שמתאים לך" in text(tomorrow)
+    assert abs(sum(domain.kcal(x) for x in s.day(tomorrow)["plan"] if "p" in x) - kcal) < 60  # the day keeps its size
+    assert menu.clear_avoided(s) == []  # nothing left to do at the next start
+
+
+def test_what_was_eaten_stays_in_the_plan(tmp_path, monkeypatch):
+    s = person(tmp_path)
+    now = dt.datetime.combine(domain.today(), dt.time(23, 0), tzinfo=domain.TZ)
+    monkeypatch.setattr(domain, "now", lambda: now)
+    d = s.day(now.date().isoformat())
+    d["plan"] = [dict(x) for x in domain.day_plan(s.schedule(), d)]
+    s.save_day(d)
+    s.set("config/avoid", {"items": [{"word": "יוגורט", "until": "", "why": ""}]})
+    menu.refit(s)
+    assert menu.clear_avoided(s) == [] and "יוגורט" in json.dumps(s.day(now.date().isoformat())["plan"], ensure_ascii=False)  # 22:00 has passed
+
+
+@pytest.mark.parametrize("text", ["אלרגיה לחלב", "טבעונית", "בלי חלב"])
+def test_protein_powder_is_milk_too(tmp_path, text):
+    """Most powders are whey. Whoever avoids milk gets a plant scoop in the menu, the top-ups and the shake to go."""
+    from coach import agent
+    s = person(tmp_path, avoid=text)
+    s.program()
+    day = s.day(domain.today().isoformat())
+    day["items"] = [{"n": "סלט", "p": 5, "f": 5, "c": 40}]
+    plan, changes = domain.rebalance(day, domain.day_plan(s.schedule(), day), 12 * 60)
+    texts = [x.get("d") or "" for rows in s.schedule().values() for x in rows] + [x.get("d") or "" for x in plan] + changes + [domain.pick_portable(30, 350)[0], domain.pick_portable(31, 280)[0]]
+    scoops = [t for t in texts if "סקופ" in t]
+    assert len(scoops) >= 3 and domain.powder(domain.SCOOP[0], "") == "סקופ חלבון צמחי" and all("חלבון צמחי" in t for t in scoops), [t for t in scoops if "צמחי" not in t]
+    assert "whey and casein powders are milk" in agent.context_message(s)
+
+
+def test_everyone_else_keeps_a_plain_scoop(tmp_path):
+    from coach import agent
+    s = person(tmp_path, avoid="אלרגיה לאגוזים")
+    s.program()
+    assert "סקופ" in menu_text(s) and "צמחי" not in menu_text(s) and "whey" not in agent.context_message(s)

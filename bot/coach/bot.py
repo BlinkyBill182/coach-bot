@@ -836,6 +836,9 @@ async def post_init(app: Application) -> None:
         if learned:
             log.info("foods the questionnaire's answer also rules out: %s", len(learned))
         menu.refit(store)
+        cleared = menu.clear_avoided(store)
+        if cleared:
+            log.info("planned meals that held a food they avoid, changed: %s", len(cleared))
     if INSTALLED and not store.was_sent("onboarding"):  # the setup page took their /start
         await offer_onboarding(lambda text, **kw: app.bot.send_message(OWNER_ID, text, **kw))
         store.mark_sent("onboarding")

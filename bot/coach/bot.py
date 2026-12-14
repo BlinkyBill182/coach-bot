@@ -12,12 +12,14 @@ import re
 import time
 from typing import Optional
 
+import httpx
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Update,
                       WebAppInfo)
 from telegram.constants import ChatAction
 from telegram.error import InvalidToken
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
                           TypeHandler, filters)
+from telegram.request import HTTPXRequest
 
 from . import alarms, domain, eta, gcal, logs, menu, movement, onboarding, planner, reminders, stt, video, web
 from .agent import BILLING_REPLY, Coach
@@ -780,12 +782,19 @@ async def post_init(app: Application) -> None:
         log.info("calendar: %s", cal.status())
 
 
+def telegram_request() -> HTTPXRequest:
+    """Tries again when the connection to Telegram can't be opened. A one-second drop lost the questionnaire's summary and its
+    buttons (14.12.2026), and would lose a reminder. Only opening the connection is retried, so nothing is sent twice."""
+    return HTTPXRequest(connection_pool_size=256, httpx_kwargs={
+        "transport": httpx.AsyncHTTPTransport(retries=5, limits=httpx.Limits(max_connections=256, max_keepalive_connections=256))})
+
+
 def main() -> None:
     logs.start()
     loaded = store.load_starter(os.path.join(os.path.dirname(__file__), "..", "starter"))
     if loaded:
         log.info("new install: loaded the starter plan %s", loaded)
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app = Application.builder().token(TOKEN).request(telegram_request()).post_init(post_init).build()
     app.add_handler(TypeHandler(Update, log_update), group=-1)
     app.add_error_handler(on_error)
     app.add_handler(CommandHandler("start", cmd_start))

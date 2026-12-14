@@ -26,7 +26,7 @@ def test_agent_tool_loop(store, tmp_path, monkeypatch):
     assert reply == "רשמתי 72.1"
     assert store.day("2026-10-19")["weight"] == 72.1
     first = calls[0]
-    assert first["model"] == "claude-opus-5-5" and first["fallbacks"] == "default"
+    assert first["model"] == "claude-haiku-5-5" and first["fallbacks"] == "default"
     roles = [m["role"] for m in first["messages"]]
     assert roles == ["user", "system"]
     second = [m["role"] for m in calls[1]["messages"]]
@@ -46,38 +46,48 @@ def test_bot_module_imports(monkeypatch, tmp_path):
     assert bot.OWNER_ID == 0
 
 
-def test_load_system_appends_exercise_reference(tmp_path, monkeypatch):
-    from coach import agent
-    (tmp_path / "SKILL.md").write_text("---\nname: x\n---\nCoach body", encoding="utf-8")
-    monkeypatch.setenv("SKILL_PATH", str(tmp_path / "SKILL.md"))
-    assert "Exercise reference" not in agent.load_system()
-    (tmp_path / "exercises.md").write_text("# Exercise reference\nLeg curl: seated", encoding="utf-8")
-    text = agent.load_system()
-    assert text.index("Coach body") < text.index("# Exercise reference") < text.index("Running as the user's Telegram bot")
-    assert "name: x" not in text
-
-
-def test_real_skill_folder_has_exercise_reference(monkeypatch):
-    from coach import agent
-    monkeypatch.delenv("SKILL_PATH", raising=False)
-    text = agent.load_system()
-    assert "# Muscle coach" in text and "Exercise reference" in text
-
-
-def test_load_system_appends_nutrition_reference(tmp_path, monkeypatch):
-    from coach import agent
-    (tmp_path / "SKILL.md").write_text("Coach body", encoding="utf-8")
-    (tmp_path / "exercises.md").write_text("# Exercise reference", encoding="utf-8")
-    (tmp_path / "nutrition.md").write_text("# Nutrition reference", encoding="utf-8")
+def test_load_system_without_references(tmp_path, monkeypatch):
+    from coach import agent, tools
+    (tmp_path / "SKILL.md").write_text("---\nname: x\n---\nCoach body\n<!-- claude-code -->\nfile formats\n<!-- /claude-code -->\nMore", encoding="utf-8")
     monkeypatch.setenv("SKILL_PATH", str(tmp_path / "SKILL.md"))
     text = agent.load_system()
-    assert text.index("# Exercise reference") < text.index("# Nutrition reference") < text.index("Running as the user's Telegram bot")
+    assert text.index("Coach body") < text.index("More") < text.index("Running as the user's Telegram bot")
+    assert "name: x" not in text and "file formats" not in text
+    assert "read_reference" not in {t["name"] for t in tools.enabled_tools()}  # no chapters, no tool
 
 
-def test_real_skill_folder_has_nutrition_reference(monkeypatch):
-    from coach import agent
+def test_the_long_references_are_opened_by_chapter(store, monkeypatch):
+    import asyncio
+    from coach import agent, knowledge, tools
     monkeypatch.delenv("SKILL_PATH", raising=False)
-    assert "# Nutrition reference" in agent.load_system()
+    text = agent.load_system()
+    assert "# Muscle coach" in text and "## Daily rules for the bot" in text
+    assert "Schoenfeld" not in text and "Aragon" not in text  # 17k tokens that "drank two glasses" doesn't need
+    topics = next(t for t in tools.enabled_tools() if t["name"] == "read_reference")["input_schema"]["properties"]["topic"]["enum"]
+    assert "Protein" in topics and "Principles" in topics and any(t.startswith("לחיצת חזה (") for t in topics)
+    out, err = asyncio.run(tools.ToolRunner(store, None).run("read_reference", {"topic": "Protein"}))
+    assert not err and len(out) > 500
+    out, err = asyncio.run(tools.ToolRunner(store, None).run("read_reference", {"topic": "nope"}))
+    assert err and "Protein" in out
+    both = "".join(open(f"{knowledge.os.path.dirname(knowledge.skill_path())}/{f}", encoding="utf-8").read() for f in knowledge.FILES)
+    assert sum(map(len, knowledge.chapters().values())) > 0.93 * len(both)  # nothing fell between the chapters
+
+
+def test_every_starter_exercise_has_cues(monkeypatch):
+    import json
+    from coach import knowledge
+    monkeypatch.delenv("SKILL_PATH", raising=False)
+    lib = json.load(open("starter/config/exercises.json", encoding="utf-8"))
+    planned = {r["name"] for rows in lib["plans"].values() for r in rows}
+    missing = [n for n in planned if not knowledge.cues(n)]
+    assert not missing
+
+
+def test_no_calendar_no_calendar_rules():
+    from coach import agent, tools
+    assert agent.NO_CALENDAR in agent.load_system(False) and "- Plans follow the calendar" not in agent.load_system(False)
+    assert agent.NO_CALENDAR not in agent.load_system(True)
+    assert "delete_gym_event" not in {t["name"] for t in tools.enabled_tools(False)}
 
 
 def test_billing_error_queues_the_message(store, monkeypatch):
@@ -167,6 +177,7 @@ def test_escalation_switches_to_the_senior_model(store, monkeypatch):
     from types import SimpleNamespace as NS
     from coach import agent
     monkeypatch.setattr(agent, "FAST_MODEL", "claude-sonnet-5-5")
+    monkeypatch.setattr(agent, "MODEL", "claude-opus-5-5")
     seen = []
 
     class Client:
@@ -258,3 +269,57 @@ def test_searches_count_in_the_cost():
     u0 = NS(**base)
     u2 = NS(**base, server_tool_use=NS(web_search_requests=2, web_fetch_requests=1))
     assert round(agent.usage_cost("claude-opus-5-5", u2) - agent.usage_cost("claude-opus-5-5", u0), 4) == 0.02
+
+
+def _answers(store, steps):
+    """Runs one message against scripted model steps and returns the reply the user gets."""
+    import asyncio
+    from types import SimpleNamespace as NS
+    from coach import agent
+    usage = NS(input_tokens=1, output_tokens=1, cache_read_input_tokens=0, cache_creation_input_tokens=0, cache_creation=None, server_tool_use=None)
+    left = list(steps)
+
+    async def create(**kw):
+        blocks = left.pop(0)
+        return NS(stop_reason="tool_use" if any(b.type == "tool_use" for b in blocks) else "end_turn", content=blocks, usage=usage)
+    c = agent.Coach.__new__(agent.Coach)
+    c.store, c.cal, c.system, c.client = store, None, [], NS(beta=NS(messages=NS(create=create)))
+    return asyncio.run(c.respond(1, "כואב לי", "כואב לי"))
+
+
+def test_advice_written_next_to_a_tool_call_reaches_the_user(store):
+    from types import SimpleNamespace as NS
+    from coach import domain
+    note = NS(type="tool_use", id="1", name="add_note", input={"date": domain.today().isoformat(), "text": "כאב בכתף", "target": "day"})
+    text = lambda t: NS(type="text", text=t, citations=None)
+    stop = "תפסיקי את לחיצת החזה עכשיו. כאב חד בכתף לא ממשיכים דרכו. " + "אם הכאב נמשך יותר מכמה ימים או מופיע במנוחה, לכי לרופא או לפיזיותרפיסט. " * 2
+    assert _answers(store, [[text(stop), note], [text("רשמתי בהערות.")]]) == stop.strip() + "\n\nרשמתי בהערות."
+    assert _answers(store, [[text("רגע, רושם."), note], [text("רשמתי.")]]) == "רשמתי."  # a preamble stays out
+
+
+def test_markdown_never_reaches_telegram(store):
+    from types import SimpleNamespace as NS
+    assert _answers(store, [[NS(type="text", text="## היום\n**בוקר** 5*2 = 10\n#1 בתוכנית", citations=None)]]) == "היום\nבוקר 5*2 = 10\n#1 בתוכנית"
+
+
+def test_the_cheap_model_thinks_more(monkeypatch):
+    from coach import agent
+    monkeypatch.delenv("COACH_EFFORT", raising=False)
+    assert agent.effort("claude-haiku-5-5") == "high" and agent.effort("claude-opus-5-5") == "medium"
+    monkeypatch.setenv("COACH_EFFORT", "low")
+    assert agent.effort("claude-haiku-5-5") == "low"
+
+
+def test_a_meal_whose_time_passed_is_asked_about(store):
+    import datetime as dt
+    from coach import agent, domain
+    day = store.day(domain.today().isoformat())
+    day["plan"] = [{"t": "12:45", "n": "ארוחת צהריים", "d": "עוף", "kind": "meal", "p": 40, "f": 10, "c": 50},
+                   {"t": "16:00", "n": "ביניים", "d": "תפוח", "kind": "meal", "p": 2, "f": 1, "c": 30}]
+    store.save_day(day)
+    now = dt.datetime.combine(domain.today(), dt.time(13, 30), tzinfo=domain.TZ)
+    assert "time passed: 12:45 ארוחת צהריים." in agent.context_message(store, now)
+    day["items"] = [{"n": "ארוחת צהריים", "p": 40, "f": 10, "c": 50}]
+    store.save_day(day)
+    text = agent.context_message(store, now)
+    assert "time passed" not in text and "Logged items: ארוחת צהריים." in text

@@ -11,7 +11,7 @@ import uuid
 from typing import Any, Awaitable, Callable, Optional
 
 from .personal import HOME_ADDRESS
-from . import alarms, domain, eta, menu, movement, planner, wolt
+from . import alarms, domain, eta, knowledge, menu, movement, planner, wolt
 from .gcal import Calendar
 from .store import Store
 
@@ -25,6 +25,8 @@ def _obj(props: dict, required: list[str]) -> dict:
 
 
 TOOLS: list[dict] = [
+    {"name": "read_reference", "description": "Open one chapter of your coaching knowledge: an exercise (setup, cues, mistakes, alternatives), training principles, program design, or a nutrition topic, with the studies behind it. Read it before you answer why, whether something works, about a supplement, a health question, an exercise swap or technique, or a study. Not needed for logging, what is left today, or what to eat now.",
+     "input_schema": _obj({"topic": {"type": "string"}}, ["topic"])},
     {"name": "get_day", "description": "Read one day's log: weight, creatine, meals with macros, totals, what's left against the target, workout sets, the closing checklist and the day's plan.",
      "input_schema": _obj({"date": DATE}, ["date"])},
     {"name": "add_meals", "description": "Log one or more foods for a day. Estimate grams of protein, fat and carbs; pass kcal only when it comes from a label.",
@@ -52,7 +54,7 @@ TOOLS: list[dict] = [
      "input_schema": _obj({"date": DATE, "name": {"type": "string"}, "superset": {"type": "string"}}, ["date", "name"])},
     {"name": "set_workout_done", "description": "Mark the day's workout as completed or not. Marking it done removes empty sets and empty exercise rows and keeps supersets together.",
      "input_schema": _obj({"date": DATE, "done": {"type": "boolean"}}, ["date", "done"])},
-    {"name": "skip_workout", "description": "Record that the user is not training on a planned training day (their decision: tired, busy, out). Removes planned exercises that have no reported reps, marks the day so the evening job doesn't log the workout from the plan, takes the workout line out of the day's plan, and the day breaks the training streak. For today or a coming day it also deletes that day's gym event from Google Calendar (saying they won't train is their yes), unless keep_event is true. Use set_workout_done instead if they did train; to train later the same day use move_workout.",
+    {"name": "skip_workout", "description": "Record that the user is not training on a planned training day (their decision: tired, busy, out). Removes planned exercises that have no reported reps, marks the day so the evening job doesn't log the workout from the plan, takes the workout line out of the day's plan, and the day breaks the training streak. For today or a coming day it also deletes that day's gym event from Google Calendar (saying they won't train is their yes), unless keep_event is true. Not when they want the workout on another day: that is set_day_program for both days. Use set_workout_done instead if they did train; to train later the same day use move_workout.",
      "input_schema": _obj({"date": DATE, "reason": {"type": "string", "description": "Short Hebrew reason, e.g. 'הופעה בערב'."},
                            "keep_event": {"type": "boolean", "description": "True only when they asked to keep the gym event in their calendar."}}, ["date", "reason"])},
     {"name": "add_note", "description": "Append a note to the day (sleep, hunger, pain) or to the workout.",
@@ -65,41 +67,41 @@ TOOLS: list[dict] = [
                            "description": {"type": "string", "description": "Short Hebrew: what and where, e.g. 'מסעדה: עוף או סלמון עם אורז (הערכה)'."},
                            "p": {"type": "number"}, "f": {"type": "number"}, "c": {"type": "number"},
                            "time": {"type": "string", "description": "HH:MM, optional new time."}}, ["date", "item", "description", "p", "f", "c"])},
-    {"name": "set_day_program", "description": "Change what a day is: a training day of a given program day, or a rest day (the user swaps or moves workouts). Training: sets type and cycleDay, loads that day's exercises with last weights (replacing planned rows without reps), creates a gym event if the calendar has none, moves it to start/end, and rebuilds the day's meal plan around it (pinned items stay). Rest: drops planned exercises without reps and rebuilds the plan; if a gym event remains, it is returned so you can ask the user whether to delete it (delete_gym_event). Program days: 1 push, 2 pull, 3 legs, 5 upper, 6 lower.",
+    {"name": "set_day_program", "description": "Change what a day is: a training day of a given program day, or a rest day. To move a workout to another day call it twice: the old day becomes rest, the new day becomes train with that cycle_day. Training: sets type and cycleDay, loads that day's exercises with last weights (replacing planned rows without reps), creates a gym event if the calendar has none, moves it to start/end, and rebuilds the day's meal plan around it (pinned items stay). Rest: drops planned exercises without reps and rebuilds the plan; if a gym event remains, it is returned so you can ask the user whether to delete it (delete_gym_event). Program days: 1 push, 2 pull, 3 legs, 5 upper, 6 lower.",
      "input_schema": _obj({"date": DATE, "type": {"type": "string", "enum": ["train", "rest"]},
                            "cycle_day": {"type": "integer", "enum": [1, 2, 3, 5, 6], "description": "Program day for a training day."},
                            "start": {"type": "string", "description": "HH:MM workout start (training days). Omit to use the first free slot from 09:00."},
                            "end": {"type": "string", "description": "HH:MM workout end, optional (default 90 min)."}}, ["date", "type"])},
     {"name": "delete_gym_event", "description": "Delete the gym event on a date from Google Calendar. Only after the user said yes (e.g. a day they turned into a rest day). skip_workout already deletes it.",
      "input_schema": _obj({"date": DATE}, ["date"])},
-    {"name": "set_targets", "description": "Lasting change to the daily targets for training or rest days (kcal, protein, fat, carbs). Two steps: confirm=false returns a preview to show the user; after their yes, call again with the same values and confirm=true.",
+    {"name": "set_targets", "description": "Lasting change to the daily targets for training or rest days (kcal, protein, fat, carbs). Two steps: confirm=false returns a preview to show the user; after their yes in a later message call again with only day_type and confirm=true: it saves exactly what the preview showed. If they asked for any change, send a new preview (confirm=false) instead.",
      "input_schema": _obj({"day_type": {"type": "string", "enum": ["train", "rest"]},
                            "kcal": {"type": "number"}, "protein": {"type": "number"}, "fat": {"type": "number"}, "carbs": {"type": "number"},
                            "confirm": {"type": "boolean"}}, ["day_type", "confirm"])},
     {"name": "set_avoid", "description": "Foods the bot must never suggest by itself (plan, top-ups, on-the-go meals): an allergy, a diet, a dislike, or a food to leave out until a date. Pass the full list; it replaces the old one (get it from the context message). word: the Hebrew stem as it appears in food names, e.g. 'אגוז', 'יוגורט', 'ביצ'. Call it whenever the user says they can't or won't eat something. It doesn't rewrite a menu they already approved: offer update_meal_template for that.",
      "input_schema": _obj({"items": {"type": "array", "items": _obj({"word": {"type": "string"}, "until": {"type": "string", "description": "YYYY-MM-DD, the last day. Omit when it is for good."},
                                                                          "why": {"type": "string"}}, ["word"])}}, ["items"])},
-    {"name": "set_week", "description": "Lasting change to which weekday is which program day (1 push, 2 pull, 3 legs, 4 rest, 5 upper, 6 lower, 7 rest). Pass only the weekdays that change. train_at: the usual hour of the workout, when it changes. Two steps: preview (confirm=false), then apply after the user's yes (confirm=true, same values).",
+    {"name": "set_week", "description": "Lasting change to which weekday is which program day (1 push, 2 pull, 3 legs, 4 rest, 5 upper, 6 lower, 7 rest). Pass only the weekdays that change. train_at: the usual hour of the workout, when it changes. Two steps: preview (confirm=false); after their yes in a later message call again with only confirm=true: it saves exactly what the preview showed. If they asked for any change, send a new preview (confirm=false) instead.",
      "input_schema": _obj({"days": {"type": "object", "description": "e.g. {\"wed\": 5, \"thu\": 4}; keys sun mon tue wed thu fri sat.",
                                     "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 7}},
                            "train_at": {"type": "string", "description": "HH:MM"},
                            "confirm": {"type": "boolean"}}, ["confirm"])},
-    {"name": "update_exercise_plan", "description": "Lasting change to one program day's exercises: the full ordered list with superset letters. New exercise names are added to the library (give muscle). Two steps: preview (confirm=false) shows the change and the weekly sets per muscle; apply after the user's yes (confirm=true, same values).",
+    {"name": "update_exercise_plan", "description": "Lasting change to one program day's exercises: the full ordered list with superset letters. New exercise names are added to the library (give muscle). Two steps: preview (confirm=false) shows the change and the weekly sets per muscle; after their yes in a later message call again with only program_day and confirm=true: it saves exactly what the preview showed. If they asked for any change, send a new preview (confirm=false) instead.",
      "input_schema": _obj({"program_day": {"type": "integer", "enum": [1, 2, 3, 5, 6]},
                            "exercises": {"type": "array", "minItems": 1, "items": _obj({
                                "name": {"type": "string"}, "superset": {"type": "string"},
                                "sets": {"type": "integer", "minimum": 1, "maximum": 8},
                                "lo": {"type": "integer", "minimum": 1, "maximum": 50}, "hi": {"type": "integer", "minimum": 1, "maximum": 50},
                                "muscle": {"type": "string", "enum": list(domain.MUSCLES)}}, ["name"])},
-                           "confirm": {"type": "boolean"}}, ["program_day", "exercises", "confirm"])},
-    {"name": "update_meal_template", "description": "Lasting change to the daily meal template for training or rest days: the full list of entries (time, name, description, kind, macros). Two steps: preview (confirm=false) shows totals against the targets; apply after the user's yes (confirm=true, same values).",
+                           "confirm": {"type": "boolean"}}, ["program_day", "confirm"])},
+    {"name": "update_meal_template", "description": "Lasting change to the daily meal template for training or rest days: the full list of entries (time, name, description, kind, macros). Two steps: preview (confirm=false) shows totals against the targets, and what you tell the user is taken from it; after their yes in a later message call again with only day_type and confirm=true: it saves exactly what the preview showed. If they asked for any change, send a new preview (confirm=false) instead.",
      "input_schema": _obj({"day_type": {"type": "string", "enum": ["train", "rest"]},
                            "entries": {"type": "array", "minItems": 1, "items": _obj({
                                "t": {"type": "string", "description": "HH:MM"}, "n": {"type": "string"}, "d": {"type": "string"},
                                "kind": {"type": "string", "enum": ["wake", "meal", "train", "other"]},
                                "p": {"type": "number"}, "f": {"type": "number"}, "c": {"type": "number"}, "k": {"type": "number"}},
                                ["t", "n", "kind"])},
-                           "confirm": {"type": "boolean"}}, ["day_type", "entries", "confirm"])},
+                           "confirm": {"type": "boolean"}}, ["day_type", "confirm"])},
     {"name": "wolt_search", "description": "Restaurants on Wolt that deliver now, best rated first (the rating weighted by how many people rated it), only places rated 8.5+ when there are enough. Places whose main thing is dessert or drinks, or a food on the user's hidden list, are left out unless the query asks for it. where: an address or place in Israel; omit to use the user's last shared location (or their home if none). query: the kind of food in one word (e.g. 'סושי', 'פוקי', 'עוף', 'גריל', 'סלט'); places where it is the specialty come first. Returns name, slug, delivery minutes, rating, ratings (how many), price level, specialty (the place's kinds of food, main first), signature (dishes Wolt shows for the place), link.",
      "input_schema": _obj({"where": {"type": "string"}, "query": {"type": "string"},
                            "max_minutes": {"type": "integer", "minimum": 10, "maximum": 120}}, [])},
@@ -165,14 +167,35 @@ TOOLS: list[dict] = [
 ]
 
 
-def enabled_tools() -> list[dict]:
+# lasting changes that wait for the user's yes, and the argument that tells one waiting change from another
+LASTING = {"set_targets": "day_type", "set_week": None, "update_exercise_plan": "program_day", "update_meal_template": "day_type"}
+PREVIEW_TTL = 6 * 3600
+CALENDAR_TOOLS = {"delete_gym_event", "set_at_home", "set_travel_time"}
+
+
+def enabled_tools(calendar: bool = True) -> list[dict]:
     """Tools of add-ons that are off don't reach Claude, so it doesn't offer what it can't do."""
-    off = set()
+    off = set() if calendar else set(CALENDAR_TOOLS)
+    topics = knowledge.topics()
+    if not topics:
+        off.add("read_reference")
     if not wolt.enabled():
         off |= {"wolt_search", "wolt_menu"}
     if not eta.enabled():
         off |= {"get_drive_time"}
-    return [t for t in TOOLS if t["name"] not in off]
+    return [t if t["name"] != "read_reference" else {**t, "input_schema": _obj({"topic": {"type": "string", "enum": topics}}, ["topic"])}
+            for t in TOOLS if t["name"] not in off]
+
+
+def waiting(store: Store) -> list[str]:
+    """Previews the user hasn't answered. The chat keeps only text, so without this the next turn doesn't know one is waiting."""
+    out = []
+    for name, k in LASTING.items():
+        for v in {"day_type": ("train", "rest"), "program_day": (1, 2, 3, 5, 6), None: (None,)}[k]:
+            prev = json.loads(store.get_meta(ToolRunner._preview_key(name, {k: v})) or "{}")
+            if prev.get("args") and time.time() - prev["ts"] <= PREVIEW_TTL:
+                out.append(f"{name}" + (f" {k}={v}" if k else "") + ": " + json.dumps(prev.get("preview"), ensure_ascii=False, default=str)[:1200])
+    return out
 
 
 def _day_view(store: Store, ds: str) -> dict:
@@ -202,21 +225,38 @@ class ToolRunner:
 
     # ---------- lasting changes: preview first, apply after the user's yes ----------
 
-    def _gate(self, name: str, a: dict) -> bool:
+    @staticmethod
+    def _preview_key(name: str, a: dict) -> str:
+        """One preview per day type or program day, so new targets for both day types can wait together."""
+        k = LASTING.get(name)
+        return f"preview:{name}" + (f":{a[k]}" if k else "")
+
+    def _approved(self, name: str, a: dict) -> dict:
+        """confirm=true with nothing but the day: what is applied is the preview they said yes to, word for word."""
+        if not a.get("confirm") or any(k not in ("confirm", LASTING[name]) for k in a):
+            return a
+        prev = json.loads(self.store.get_meta(self._preview_key(name, a)) or "{}")
+        if not prev.get("args"):
+            raise ValueError("no preview is waiting: call with confirm=false and all the values, show the user, apply after their yes")
+        return {**prev["args"], "confirm": True}
+
+    def _gate(self, name: str, a: dict, preview: Any = None) -> bool:
         """False: this is a preview (remembered). True: a confirmed apply of an earlier turn's preview."""
         args = {k: v for k, v in a.items() if k != "confirm"}
-        h = hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
-        key = f"preview:{name}"
+        key = self._preview_key(name, a)
         if not a.get("confirm"):
-            self.store.set_meta(key, json.dumps({"h": h, "turn": self.turn, "ts": time.time()}))
+            self.store.set_meta(key, json.dumps({"args": args, "turn": self.turn, "ts": time.time(), "preview": preview}, ensure_ascii=False, default=str))
             return False
         prev = json.loads(self.store.get_meta(key) or "{}")
-        if prev.get("h") != h:
+        if not prev.get("args"):
             raise ValueError("no preview of exactly this change: call with confirm=false, show the user, apply after their yes")
         if prev.get("turn") == self.turn:
             raise ValueError("The user hasn't answered the preview yet: send it to them and apply only after their yes in a later message")
-        if time.time() - prev.get("ts", 0) > 6 * 3600:
+        if time.time() - prev.get("ts", 0) > PREVIEW_TTL:
             raise ValueError("the preview is over 6 hours old: show it again")
+        if prev["args"] != json.loads(json.dumps(args)):
+            raise ValueError("this is not what the preview showed. If they approved the preview, call again with only "
+                             + (f"{LASTING[name]} and " if LASTING.get(name) else "") + "confirm=true. If they asked for a change, call with confirm=false")
         self.store.set_meta(key, "{}")
         return True
 
@@ -234,6 +274,8 @@ class ToolRunner:
         if fn is None:
             return json.dumps({"error": f"unknown tool {name}"}), True
         try:
+            if name in LASTING:
+                args = self._approved(name, args)
             return json.dumps(await fn(args), ensure_ascii=False, default=str), False
         except (ValueError, KeyError, TypeError) as e:
             return json.dumps({"error": str(e)}, ensure_ascii=False), True
@@ -247,6 +289,9 @@ class ToolRunner:
         return _day_view(self.store, ds)
 
     # ---------- handlers ----------
+
+    async def t_read_reference(self, a):
+        return {"chapter": a["topic"], "text": knowledge.read(a["topic"])}
 
     async def t_get_day(self, a):
         return _day_view(self.store, a["date"])
@@ -509,6 +554,7 @@ class ToolRunner:
         items, _ = self.store.library()
         ss = (a.get("superset") or "").strip().upper() or None
         sets = [{"w": float(s["w"]), "r": int(s["r"])} for s in a["sets"]]
+        first: list[bool] = []  # nothing was reported for this exercise yet today
 
         def f(d):
             d["workout"]["skipped"] = False  # they reported sets, so they trained
@@ -521,6 +567,7 @@ class ToolRunner:
                 if ss:
                     target["ss"] = ss
                 exs.append(target)
+            first.append(not domain.done_sets(target))
             target["sets"] = sets
         v = self._edit(a["date"], f)
         days = self.store.days()
@@ -529,7 +576,8 @@ class ToolRunner:
         best_prev = domain.best_set(hist)
         top = max((x for x in sets if x["r"] > 0), key=domain.e1rm, default=None)
         pr = bool(best_prev and top and domain.e1rm(top) > domain.e1rm(best_prev))
-        return {"ok": True, "previous": prev, "personal_record": pr,
+        technique = knowledge.cues(a["name"]) if first[0] and len(sets) == 1 else ""
+        return {"ok": True, **({"technique": technique} if technique else {}), "previous": prev, "personal_record": pr,
                 "best_set_today": top, "previous_best_set": best_prev,
                 "sets_today": sum(len(domain.done_sets(e)) for e in v["workout"]["exercises"])}
 
@@ -704,10 +752,16 @@ class ToolRunner:
                 if not 0 < float(a[arg]) < 10000:
                     raise ValueError(f"{arg} out of range")
                 new[k] = float(a[arg])
+        from . import onboarding  # it imports this module
+        floor = onboarding.calorie_floor(self.store)
+        if new["k"] < floor and new["k"] < cur["targets"][typ]["k"]:
+            low = f"{floor:g}" if floor < 1e5 else f"the current {cur['targets'][typ]['k']:g}, since they are already thin"
+            raise ValueError(f"{new['k']:g} kcal is under the lowest target the bot sets for this user ({low}). Say no plainly, say why in one line, "
+                             "and offer a target that isn't under it, more walking, or a dietitian")
         macro_k = new["p"] * 4 + new["f"] * 9 + new["c"] * 4
         preview = {"day_type": typ, "before": cur["targets"][typ], "after": new,
                    "kcal_from_macros": round(macro_k), "fat_floor_ok": new["f"] >= 0.7 * domain.PERSON.get("weight", 70)}
-        if not self._gate("set_targets", a):
+        if not self._gate("set_targets", a, preview):
             return {"preview": preview, "needs_their_yes": True}
         cur["targets"][typ] = new
         self.store.set("config/program", cur)
@@ -809,7 +863,7 @@ class ToolRunner:
                 saved.append(f"{d.isoformat()} ({key}) is saved as day {doc['cycleDay']}")
         preview = {"before": name(cur["week"]), "after": name(week), "already_planned_days": saved,
                    "train_at": at or domain.hm(domain.train_at())}
-        if not self._gate("set_week", a):
+        if not self._gate("set_week", a, preview):
             return {"preview": preview, "needs_their_yes": True}
         cur["week"] = week
         if at:
@@ -874,7 +928,7 @@ class ToolRunner:
         preview = {"program_day": f"{day} {domain.CYCLE[day]}", "before": before,
                    "after": [(r.get("ss") or "-") + ":" + r["name"] for r in rows], "new_library_items": new_items,
                    "weekly_direct_sets_after": weekly}
-        if not self._gate("update_exercise_plan", a):
+        if not self._gate("update_exercise_plan", a, preview):
             return {"preview": preview, "needs_their_yes": True}
         out_plans = {str(n): [{"name": r["name"], **({"ss": r["ss"]} if r.get("ss") else {})} for r in arr] for n, arr in plans.items()}
         self.store.set("config/exercises", {"items": items, "plans": out_plans})
@@ -893,7 +947,7 @@ class ToolRunner:
                 if any(e.get(k) is None for k in ("p", "f", "c")):
                     raise ValueError(f"meal {e['n']!r} needs p, f and c")
                 o.update(p=float(e["p"]), f=float(e["f"]), c=float(e["c"]))
-                if e.get("k") is not None:
+                if e.get("k") is not None and abs(float(e["k"]) - domain.kcal(o)) <= 0.1 * domain.kcal(o):  # further off is a slip: count the macros
                     o["k"] = float(e["k"])
             entries.append(o)
         entries.sort(key=lambda x: domain.minutes(x["t"]))
@@ -901,10 +955,10 @@ class ToolRunner:
         tot = {"k": round(sum(domain.kcal(x) for x in meals)), "p": round(sum(x["p"] for x in meals)),
                "f": round(sum(x["f"] for x in meals)), "c": round(sum(x["c"] for x in meals))}
         cur = self.store.schedule()
-        preview = {"day_type": typ, "entries": [f"{x['t']} {x['n']}" + (f" ({domain.kcal(x):.0f} קק״ל, {x['p']:g} ח׳)" if x['kind'] == 'meal' else "") for x in entries],
+        preview = {"day_type": typ, "entries": [f"{x['t']} {x['n']}" + (f" ({domain.kcal(x):.0f} קק״ל, {x['p']:g} גרם חלבון)" if x['kind'] == 'meal' else "") for x in entries],
                    "totals": tot, "targets": domain.TARGETS[typ],
                    "before_totals": {"k": round(sum(domain.kcal(x) for x in cur[typ] if "p" in x))}}
-        if not self._gate("update_meal_template", a):
+        if not self._gate("update_meal_template", a, preview):
             return {"preview": preview, "needs_their_yes": True}
         self.store.set("config/schedule", {**cur, typ: entries})
         self.changed = True

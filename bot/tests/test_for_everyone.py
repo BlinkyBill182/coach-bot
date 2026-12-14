@@ -230,3 +230,38 @@ def test_coming_back_to_the_questionnaire_can_move_the_hour(tmp_path):
     ob.save_draft(s, {"when": "evening"})
     assert "18:30" in ob.finish(s, False, 42) and domain.train_at() == 18 * 60 + 30
     assert "שעת האימון" not in ob.finish(s, False, 42)
+
+
+def test_a_dropped_connection_to_telegram_is_tried_again(tmp_path, monkeypatch):
+    """Seen on Railway: the questionnaire's summary and its buttons never arrived after a one-second drop."""
+    import socket
+    from aiohttp import web
+    for k, v in (("TELEGRAM_TOKEN", "1:x"), ("OWNER_ID", "42"), ("DB_PATH", str(tmp_path / "b.db")), ("ANTHROPIC_API_KEY", "t")):
+        monkeypatch.setenv(k, v)
+    b = importlib.import_module("coach.bot")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    hits = []
+
+    async def go():
+        async def ok(request):
+            hits.append(1)
+            return web.json_response({"ok": True, "result": True})
+        app = web.Application()
+        app.router.add_post("/x", ok)
+        runner = web.AppRunner(app)
+        await runner.setup()
+
+        async def late():
+            await asyncio.sleep(0.8)  # nobody is listening until now
+            await web.TCPSite(runner, "127.0.0.1", port).start()
+        up = asyncio.create_task(late())
+        r = b.telegram_request()
+        await r.initialize()
+        assert await r.post(f"http://127.0.0.1:{port}/x") is True
+        await up
+        await r.shutdown()
+        await runner.cleanup()
+    asyncio.run(go())
+    assert hits == [1]

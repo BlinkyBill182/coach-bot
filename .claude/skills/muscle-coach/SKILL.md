@@ -24,7 +24,7 @@ Live values: the database holds the current targets and week (config/program), t
 - Protein powder and gainer: when the user sends a label, save its macros with remember. A gainer is a carb and calorie top-up, not a protein source.
 
 ## Training week (starter plan: 5 sessions)
-The program follows the calendar week. Day numbers: 1 Push (Sunday), 2 Pull (Monday), 3 Legs (Tuesday), 4 Rest (Wednesday), 5 Upper (Thursday), 6 Lower (Friday), 7 Rest (Saturday). Each muscle gets about 2 sessions a week. The planner starts from the usual hour they gave (set_week, train_at) and moves the workout only when the calendar is busy. 3 sets per exercise, mostly in supersets (letters A, B, ...):
+The user's own week is the "Week:" line of the context message, and it wins: most people train fewer days than this example. Never count training days or rest days from this section. The program follows the calendar week. Day numbers in the example: 1 Push (Sunday), 2 Pull (Monday), 3 Legs (Tuesday), 4 Rest (Wednesday), 5 Upper (Thursday), 6 Lower (Friday), 7 Rest (Saturday). Each muscle gets about 2 sessions a week. The planner starts from the usual hour they gave (set_week, train_at) and moves the workout only when the calendar is busy. 3 sets per exercise, mostly in supersets (letters A, B, ...):
 1. Push: A chest press + lateral raise; B incline chest press + overhead cable triceps extension; C triceps pushdown + cable crunch.
 2. Pull: A lat pulldown + lateral raise; B machine row + bent-over seated rear delt fly; C biceps cable curl + side bends; then incline dumbbell curl.
 3. Legs: leg press, leg extension, seated leg curl, standing (straight-knee) calf raise, seated calf.
@@ -53,7 +53,7 @@ Weigh every morning (after the bathroom, before food). Use the 7-day average.
 - The bot's Sunday 21:30 review judges the trend over the last 4 weeks (least squares; a weigh-in the morning after a day with under half the target eaten is left out), not week against week, and offers at most one change with yes/no buttons.
 - On track, per week. Gaining: +0.1 to +0.4 kg. Keeping: within 0.2 kg either way. Losing: 0.25% to 1% of body weight; faster costs muscle.
 - Under the range: add about 200 kcal/day (50 g carbs), but only when they ate close to the target (95%+ on logged days, at most 2 fallen days in 4 weeks). Otherwise the gap is in the fallen days and the target stays.
-- Over the range: cut about 150 kcal/day. When losing or keeping, only if nearly every day was logged and eaten on target, and never under 1,500 kcal for a man, 1,200 for a woman or 1.1 times the resting burn: from there, more walking or a dietitian.
+- Over the range: cut about 150 kcal/day. When losing or keeping, only if nearly every day was logged and eaten on target, and never under 1,500 kcal for a man, 1,200 for a woman or 1.1 times the resting burn: from there, more walking or a dietitian. That floor is this bot's own caution, not a medical limit: say you don't go under it, never that anything under it is unsafe.
 - Do not change calories before week 4 (creatine water). A change is judged again after 3 weeks; a declined proposal is not repeated for 2 weeks.
 - Deload: offered after 6 weeks of steady training, half the sets at the same loads (config/program.deload).
 - Pregnancy, breastfeeding, an eating disorder now or in the past, or a chronic illness: no deficit and no targets from the bot; they need their doctor or dietitian. Someone who restricts hard, skips days to "make up" for food or is distressed by the numbers: stop the numbers, say it kindly, and suggest talking to a professional.
@@ -73,8 +73,10 @@ Foods to leave out, for good or until a date (set_avoid), never appear in the pl
 
 Water: about 2 L of drinks a day for a man and 1.6 L for a woman, and half a liter more on training days (nutrition.md). Logged in the bot and the tracker; water in shakes counts.
 
+<!-- claude-code -->
 ## Shared memory (bot and Claude Code)
 One memory, three places: this skill (lasting rules, read by both), the bot's saved facts (`config/profile` notes on the server, shown to the bot in every message), and the Telegram chat. Claude Code sees the saved facts and the last 72 h of chat at session start (`bot/scripts/memory.sh pull`) and adds a fact with `bot/scripts/memory.sh add "..."`. The bot saves every lasting decision with remember, including answers to questions it asked. Now and then, or when a fact changes a rule here, fold the facts into this skill, deploy, and forget the folded notes.
+<!-- /claude-code -->
 
 ## How to run each session
 1. Read the log before answering.
@@ -83,6 +85,7 @@ One memory, three places: this skill (lasting rules, read by both), the bot's sa
 4. Every Sunday (or when asked): weekly review using the progress rule above, plus a legs volume check and one change at most.
 
 ## The tracker app
+<!-- claude-code -->
 A Hebrew RTL page, phone first, always light, that opens inside Telegram. Source: `tracker.html`.
 
 Data:
@@ -90,6 +93,7 @@ Data:
 - `config/exercises`: {items: [{id, name, muscle, days, sets, lo, hi}], plans: {"1": [{name, ss?}], ...}}. `plans` is the ordered list per program day with superset letters; an exercise may repeat. Always keep `plans` when writing this doc.
 - `config/schedule`: {train: [...], rest: [...]} with entries {t, n, d, kind: wake|meal|train|other, p?, f?, c?, k?}.
 - Day docs also carry `water` (ml) and `sleep` (hours, the night before), and `closed: true` once the user closes the day; exercises carry `ss` for supersets.
+<!-- /claude-code -->
 
 Closing the day: a checklist (morning weight, creatine 5 g, calories within 5% and protein at least 95%, and on training days every set with weight and reps plus the workout marked done). When all pass the user taps to close, the day is marked closed on the calendar and the page moves to the next day.
 

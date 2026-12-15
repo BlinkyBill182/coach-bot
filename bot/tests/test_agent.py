@@ -112,6 +112,8 @@ def test_billing_error_queues_the_message(store, monkeypatch):
     assert reply == agent.BILLING_REPLY
     assert [p["history"] for p in store.pending()] == ["סט 3: פולי 67.5×10"]
     assert store.recent_chat(1) == []  # the error is not saved as a conversation turn
+    import json
+    assert json.loads(store.get_meta("fails"))["billing"][0] == 1  # /usage shows it
     asyncio.run(c.respond(1, "x", "x", queue=False))
     assert len(store.pending()) == 1
 

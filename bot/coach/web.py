@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl
 
 from aiohttp import web
 
-from . import host, onboarding
+from . import host, onboarding, report
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -70,6 +70,8 @@ def make_app(store: Store, bot_token: str, owner_id: int, describe=None, notify=
             ok = (init and check_init_data(init, bot_token, owner_id)) or (WEB_KEY and hmac.compare_digest(key, WEB_KEY))
             if not ok:
                 return web.json_response({"code": "not_granted", "message": "open the tracker from the bot"}, status=403)
+            if request.method == "GET" and request.path.startswith(("/api/c/", "/api/d/")):
+                report.tracker_opened(store)
         return await handler(request)
 
     def err(code: str, msg: str, status: int = 400) -> web.Response:

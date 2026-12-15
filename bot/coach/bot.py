@@ -21,7 +21,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
                           TypeHandler, filters)
 from telegram.request import HTTPXRequest
 
-from . import alarms, domain, eta, gcal, logs, menu, movement, onboarding, planner, reminders, stt, video, web
+from . import alarms, domain, eta, gcal, logs, menu, movement, onboarding, planner, reminders, report, stt, video, web
 from .agent import BILLING_REPLY, PHOTO_ASK, Coach
 from .gcal import Calendar
 from .store import Store
@@ -133,6 +133,7 @@ async def log_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("handler error", exc_info=ctx.error)
+    report.fail(store, "handler")
     if isinstance(update, Update) and is_owner(update) and update.effective_chat:
         await ctx.bot.send_message(update.effective_chat.id, "משהו נכשל אצלי. כדאי לנסות שוב בעוד דקה.")
 
@@ -323,6 +324,12 @@ async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "• במסעדה: תמונה של התפריט.\n"
         "• באפליקציית משלוחים: צילום מסך של המנות.\n\n"
         "אפשר כמה תמונות ביחד."))
+
+
+async def cmd_usage(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update):
+        return
+    await update.message.reply_text(report.summary(store))
 
 
 async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -824,9 +831,11 @@ def weekly_answer(yes: bool, ds: str) -> str:
 
 
 async def post_init(app: Application) -> None:
+    report.started(store)
     await app.bot.set_my_commands([BotCommand("today", "מצב היום"), BotCommand("plan", "התוכנית למחר"),
                                    BotCommand("order", "מה להזמין? לפי תפריט שמצלמים"),
-                                   BotCommand("app", "המעקב"), BotCommand("onboarding", "שאלון פתיחה")])
+                                   BotCommand("app", "המעקב"), BotCommand("onboarding", "שאלון פתיחה"),
+                                   BotCommand("usage", "סיכום שימוש, רק מספרים")])
     if WEB_URL and OWNER_ID:
         await app.bot.set_chat_menu_button(OWNER_ID, MenuButtonWebApp("מעקב", WebAppInfo(url=WEB_URL)))
     await web.start(store, TOKEN, OWNER_ID, describe=coach.describe_build,
@@ -868,6 +877,7 @@ def main() -> None:
     app.add_handler(CommandHandler("plan", cmd_plan))
     app.add_handler(CommandHandler("app", cmd_app))
     app.add_handler(CommandHandler("order", cmd_order))
+    app.add_handler(CommandHandler("usage", cmd_usage))
     app.add_handler(CommandHandler("onboarding", cmd_onboarding))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.LOCATION & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE),

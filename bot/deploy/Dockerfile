@@ -7,7 +7,9 @@ COPY bot/ bot/
 COPY .claude/skills/muscle-coach/ skill/muscle-coach/
 COPY tracker*.html ./
 WORKDIR /app/bot
-ENV PYTHONUNBUFFERED=1 \
+ARG VERSION=dev
+ENV COACH_VERSION=$VERSION \
+    PYTHONUNBUFFERED=1 \
     SKILL_PATH=/app/skill/muscle-coach/SKILL.md \
     TRACKER_PATH=/app/tracker.html \
     DB_PATH=/data/coach.db \

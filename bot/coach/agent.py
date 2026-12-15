@@ -16,7 +16,7 @@ import anthropic
 from . import domain, movement, onboarding, planner
 from .gcal import Calendar
 from .store import Store
-from . import eta, knowledge, order, video
+from . import eta, knowledge, order, report, video
 from .tools import TOOLS, ToolRunner, enabled_tools, waiting
 
 log = logging.getLogger(__name__)
@@ -447,11 +447,13 @@ class Coach:
                 )
             except anthropic.RateLimitError:
                 reply, failed = "יש עומס על השרת של Claude. אפשר לנסות שוב בעוד דקה.", True
+                report.fail(self.store, "429")
                 break
             except anthropic.APIStatusError as e:
                 log.error("API error %s: %s", e.status_code, e.message)
                 if e.status_code in (400, 403) and self.drop_web_tools(e):
                     continue
+                report.fail(self.store, "billing" if is_billing_error(e) else str(e.status_code))
                 if is_billing_error(e):
                     # Nothing went through: keep the message and handle it once credit is back.
                     if queue:
@@ -461,10 +463,12 @@ class Coach:
                 break
             except anthropic.APIConnectionError:
                 reply, failed = "אין חיבור ל-Claude כרגע. אפשר לנסות שוב בעוד רגע.", True
+                report.fail(self.store, "connection")
                 break
             self.record_usage(model, resp)
             if resp.stop_reason == "refusal":
                 reply = "לא הצלחתי לענות על זה. אפשר לנסח אחרת."
+                report.fail(self.store, "refusal")
                 break
             messages.append({"role": "assistant", "content": resp.content})
             for blk in resp.content:  # web search and fetch run on Anthropic's side: log what was asked
